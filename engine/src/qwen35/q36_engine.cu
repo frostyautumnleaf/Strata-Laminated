@@ -22,6 +22,12 @@
 #include "strata/kernels/fused_gdn.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#if !defined(__HIPCC__) && !defined(STRATA_ENABLE_HIP)
+#include "strata/kernels/native_mma.hpp"
+#define STRATA_Q36_MMA 1
+#else
+#define STRATA_Q36_MMA 0
+#endif
 #include "strata/kernels/native_moe.hpp"
 #include "strata/core/peer_experts.hpp"
 #include "strata/kernels/native_router.hpp"
@@ -916,6 +922,31 @@ __global__ void k_route_scatter(const int32_t* ids, int n_ent, int K_, int32_t* 
     inv[e] = r;   // entry e's sorted row: where its down product lands
 }
 
+/// The probability of the largest of n logits under their softmax, 1 / sum(exp(l - max)): one block (blockDim a multiple
+/// of 32, up to 1024).  For --spec-min-p.  Ported from Lamina (github.com/eddoursul/Lamina, MIT).
+__global__ void k_pmax(const float* lg, int n, float* out) {
+    __shared__ float sm[32], ss[32];
+    auto merge = [](float& m, float& s, float m2, float s2) {   // two (max, sum of exp(l - max)) into one
+        const float mn = fmaxf(m, m2);
+        s = (m == -INFINITY ? 0.f : s * expf(m - mn)) + (m2 == -INFINITY ? 0.f : s2 * expf(m2 - mn));
+        m = mn;
+    };
+    float m = -INFINITY, s = 0.f;
+    for (int i = (int) threadIdx.x; i < n; i += (int) blockDim.x) merge(m, s, lg[i], 1.f);
+    for (int o = 16; o > 0; o >>= 1) merge(m, s, __shfl_xor_sync(0xffffffffu, m, o), __shfl_xor_sync(0xffffffffu, s, o));
+    const int w = (int) threadIdx.x / 32, l = (int) threadIdx.x % 32;
+    if (l == 0) {
+        sm[w] = m;
+        ss[w] = s;
+    }
+    __syncthreads();
+    if (w != 0) return;
+    m = l < (int) blockDim.x / 32 ? sm[l] : -INFINITY;
+    s = l < (int) blockDim.x / 32 ? ss[l] : 0.f;
+    for (int o = 16; o > 0; o >>= 1) merge(m, s, __shfl_xor_sync(0xffffffffu, m, o), __shfl_xor_sync(0xffffffffu, s, o));
+    if (l == 0) out[0] = 1.f / s;
+}
+
 /// The greedy pick of one logits row: out = argmax (lowest id on ties).  Stage 1: `gridDim.x` blocks each write the
 /// best of their stride into (pv, pi); stage 2 (one block, n = the stage-1 block count) reads those.
 __global__ void k_argmax(const float* x, int n, int32_t* out, float* pv, int32_t* pi, bool stage2) {
@@ -1628,6 +1659,21 @@ struct Engine {
     float* hmain = nullptr;   // [tmax][N] the main model's final normed hidden of each row (the MTP seeds)
     float* hlast = nullptr;   // [N] that of the last processed position (zeros before the first): the current session's
     void *q8, *xq, *escr;
+    // a verify window's products (2-8 rows) read an interleaved copy of xq's / q8's rows: the copy, and whether it still
+    // matches (every writer of xq / q8 clears the flag).  STRATA_Q36_IL: 0 = the column-by-column MMVQ, exact = the
+    // interleaved dp4a kernels alone (bitwise the same), else also the tensor-core kernels (equal to float rounding).
+    void *xq_il = nullptr, *q8_il = nullptr;
+    bool xq_il_ok = false, q8_il_ok = false;
+    const int il_mode = [] {
+        const char* e = std::getenv("STRATA_Q36_IL");
+        if (e != nullptr && std::string(e) == "0") return 0;
+        if ((e != nullptr && std::string(e) == "exact") || std::getenv("STRATA_Q36_VERIFY") != nullptr) return 1;
+        return 2;
+    }();
+    void il_stale(const void* p) {
+        if (p == xq) xq_il_ok = false;
+        else if (p == q8) q8_il_ok = false;
+    }
     int32_t *ids, *grp_start, *n_groups, *ent_dst, *ent_tok, *tok, *pos0, *pick;
     int32_t* hpin = nullptr;   // pinned staging: [0] decode token, [1] position, [2..9] picks, [10] max rows, [16..] tokens
     unsigned long long* grp_ptr;
@@ -1982,6 +2028,10 @@ struct Engine {
         const int max_in = (int) std::max<int64_t>({2 * g.n_embd, g.ssm_value_dim, g.n_head * g.head_dim, g.n_ff_shexp});
         CK(cudaMalloc(&q8, K::native_q8_1_bytes(max_in, 1) * T));
         CK(cudaMalloc(&xq, K::native_q8_1_bytes((int) N, 1) * T));
+        if (il_mode) {
+            CK(cudaMalloc(&q8_il, K::native_q8_1_il_bytes(max_in, 8)));
+            CK(cudaMalloc(&xq_il, K::native_q8_1_il_bytes((int) N, 8)));
+        }
         x16 = dalloc_t<__half>(T * (size_t) max_in);
         if (cublasCreate(&blas) != CUBLAS_STATUS_SUCCESS || cublasSetStream(blas, st) != CUBLAS_STATUS_SUCCESS) {
             std::fprintf(stderr, "strata-q36: cuBLAS handle failed\n");
@@ -2136,6 +2186,7 @@ struct Engine {
             tok_m = dalloc_t<int32_t>(T);
             pos0_m = dalloc_t<int32_t>(1);
             pick_m = dalloc_t<int32_t>(1);
+            p_draft = dalloc(1);
         }
         sess.resize((size_t) n_sess);
         gsets.resize((size_t) n_sess);
@@ -2401,7 +2452,10 @@ struct Engine {
         else mmq(w, q, out, T);
     }
     /// x [T][n] -> its q8_1 image (T contiguous columns: one vector of T * n), for every matrix that reads x.
-    void quant(const float* xin, int n, int T, void* q) { K::native_quantize_q8_1(xin, q, n * T, 1, st); }
+    void quant(const float* xin, int n, int T, void* q) {
+        il_stale(q);
+        K::native_quantize_q8_1(xin, q, n * T, 1, st);
+    }
     // ---- decode kernels of this engine (q36_kernels.cuh), each the old kernel's bits (STRATA_Q36_VERIFY=1 compares)
     bool fast_k = std::getenv("STRATA_Q36_OLD_KERNELS") == nullptr;
     bool verify_k = std::getenv("STRATA_Q36_VERIFY") != nullptr;
@@ -2514,6 +2568,7 @@ struct Engine {
                 CK(cudaMemcpyAsync(vx_, x, (size_t) T * N * 4, cudaMemcpyDeviceToDevice, st));
                 k_add_rms<<<T, kThreads, 0, st>>>(vx_, y, L.post_norm, vh_, N, m->eps);
             }
+            il_stale(xq);
             q36k::k_add_rms_q<<<T, 256, 0, st>>>(x, y, L.post_norm, h, (q36k::QB*) xq, N, m->eps);
             xq_post = true;
             if (verify_k) {
@@ -2549,6 +2604,7 @@ struct Engine {
             q36k::k_sh_gu<NCV, 2, false><<<grid, 1024, 0, st>>>(wa, nullptr, wb, nullptr, (const q36k::QB*) xq, \
                                                                 (q36k::QB*) q8, nb, FS);                     \
         break;
+        il_stale(q8);
         switch (T) { Q36_SH(1) Q36_SH(2) Q36_SH(3) Q36_SH(4) }
 #undef Q36_SH
         if (verify_k) {
@@ -2681,6 +2737,7 @@ struct Engine {
         }
         if (small) {
             const bool mkq = wn != nullptr && hout == h;   // the next layer's input, quantized here
+            if (mkq) il_stale(xq);
             q36k::k_moe_out_small<<<T, 1024, 0, st>>>(x, eparts, prow, ewts, Kp, shared, sgate, sgs, wn, hout, N, m->eps,
                                                       mkq ? (q36k::QB*) xq : nullptr);
             xq_ready = mkq;
@@ -2694,8 +2751,31 @@ struct Engine {
         xq_ready = false;
         k_moe_out<<<T, kThreads, 0, st>>>(x, eparts, prow, ewts, Kp, shared, sgate, sgs, wn, hout, N, m->eps);
     }
+    /// A window of 2-8 rows from xq or q8 on the tensor cores or the interleaved kernels, where either takes the matrix
+    /// (K-quants and IQ4_XS); false: nothing launched.
+    bool mmq_window(const Mat& w, const void* q, float* out, int T) {
+        if (!il_mode || T < 2 || T > 8 || (q != xq && q != q8)) return false;
+#if STRATA_Q36_MMA
+        const bool tc = il_mode == 2 && K::native_mma_takes(w.type, w.d, w.n_in, w.n_out, T);
+#else
+        const bool tc = false;
+#endif
+        if (!tc && !K::native_mmvq_il_supported(w.type, T, w.n_out)) return false;
+        void* il = q == xq ? xq_il : q8_il;
+        bool& ok = q == xq ? xq_il_ok : q8_il_ok;
+        if (!ok) {
+            K::native_q8_1_interleave(q, il, w.n_in, T, st);
+            ok = true;
+        }
+#if STRATA_Q36_MMA
+        if (tc && K::native_mma(w.type, w.d, il, out, w.n_in, w.n_out, T, st)) return true;
+#endif
+        K::native_mmvq_il(w.type, w.d, q, il, out, w.n_in, w.n_out, T, st);
+        return true;
+    }
     /// y [T][n_out] = W x from x's q8_1 image, 8 columns per launch.
     void mmq(const Mat& w, const void* q, float* out, int T) {
+        if (mmq_window(w, q, out, T)) return;
         if (q8_small(w, q, out, T)) return;
         const size_t qb = K::native_q8_1_bytes(w.n_in, 1);
         for (int c0 = 0; c0 < T; c0 += 8) {
@@ -2715,6 +2795,7 @@ struct Engine {
         const int HK = (int) g.ssm_k_heads, HV = (int) g.ssm_v_heads, D = (int) g.ssm_state_size;
         const int C = (int) g.ssm_conv_channels;
         const int H = (int) g.n_head, HKV = (int) g.n_head_kv, HD = (int) g.head_dim;
+        xq_il_ok = q8_il_ok = false;   // a captured graph of this layer must make its own interleaved copies
         if (!L.attn) {
             float* qkv_b = verify ? v_qkv[li] : qkv;
             float* hc_b = verify ? v_hc[li] : hc;
@@ -3006,6 +3087,7 @@ struct Engine {
             if (!shared_gu(L, T)) {
                 apply(L.sh_gate, xq, sg, T);
                 apply(L.sh_up, xq, su, T);
+                il_stale(q8);
                 K::native_swiglu_quantize_q8_1(sg, su, q8, FS, T, st);   // SwiGLU and its q8_1 image in one launch
             }
             mmq(L.sh_down, q8, sy, T);
@@ -3055,12 +3137,18 @@ struct Engine {
     /// the most frequent ones).  A draft only proposes: the verify window decides, so a token outside the subset is a
     /// rejected draft and nothing else - the answer is the plain greedy answer whatever draft_n is.  0 = the whole vocabulary.
     int draft_n = 0;
+    // --spec-min-p: a step's drafts end before one whose joint probability with the drafts before it, under the draft head, is
+    // below this (0: every step makes --mtp drafts).  head_n: the logits head_draft wrote, p_draft: its pick's probability
+    float draft_min_p = 0.f;
+    int head_n = 0;
+    float* p_draft = nullptr;
     void head_draft(const float* hn) {
         const auto& g = m->g;
         const int N = (int) g.n_embd;
         const Mat& hd = m->head;
         if (!fast_k || draft_n <= 0 || draft_n >= g.n_vocab || draft_n % 8 != 0 || hd.type != 8 || hd.n_in != N || N / 32 != 64) {
             head_rows(hn, 1, logits_m, pick_m);
+            head_n = (int) g.n_vocab;
             return;
         }
         quant(hn, N, 1, q8);
@@ -3075,6 +3163,7 @@ struct Engine {
         }
         k_argmax<<<dim3(kArgBlocks, 1), kThreads, 0, st>>>(logits_m, draft_n, pick_m, amv, ami, false);
         k_argmax<<<dim3(1, 1), kThreads, 0, st>>>(logits_m, kArgBlocks, pick_m, amv, ami, true);
+        head_n = draft_n;
     }
 
     /// The MTP block over T rows: row t reads token tok_m[t] at position p0 + t (also at *pos0_m) and the seed hidden
@@ -3976,11 +4065,25 @@ struct Engine {
         CK(cudaMemcpyAsync(seeds + fix.size() * (size_t) N, hlast, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
         forward_mtp(T0, pos - (int64_t) fix.size(), seeds, D > 0, false);
         drafts.assign((size_t) D, 0);
-        if (D > 0) {
+        // a draft's pick and, with --spec-min-p, whether the drafts so far are together sure enough (the product of their
+        // probabilities under the draft head) to keep it, else the drafts end before it.  The probability is read outside the
+        // draft step's captured graph, which then stays as it was.
+        float joint = 1.f;
+        auto take = [&](int d) {
+            if (draft_min_p > 0.f) {
+                k_pmax<<<1, 1024, 0, st>>>(logits_m, head_n, p_draft);
+                CK(cudaMemcpyAsync(hpin + 11, p_draft, 4, cudaMemcpyDeviceToHost, st));
+            }
             CK(cudaMemcpyAsync(hpin + 2, pick_m, 4, cudaMemcpyDeviceToHost, st));
             CK(cudaStreamSynchronize(st));
-            drafts[0] = hpin[2];
-        }
+            drafts[(size_t) d] = hpin[2];
+            if (draft_min_p <= 0.f) return;
+            float p = 0.f;
+            std::memcpy(&p, hpin + 11, 4);
+            joint *= p;
+            if (joint < draft_min_p) D = d;
+        };
+        if (D > 0) take(0);
         int last_row = T0 - 1;   // the row of the previous MTP call whose output seeds the next draft
         for (int d = 1; d < D; ++d) {   // chained: (the block's own output, the last draft) at the next position
             hpin[0] = drafts[(size_t) d - 1];
@@ -3991,10 +4094,9 @@ struct Engine {
             last_row = 0;
             if (mtp_graph) graph_run(gs().gm1, [&] { forward_mtp(1, pos + d, seeds, true, use_graph); });
             else forward_mtp(1, pos + d, seeds, true, false);
-            CK(cudaMemcpyAsync(hpin + 2, pick_m, 4, cudaMemcpyDeviceToHost, st));
-            CK(cudaStreamSynchronize(st));
-            drafts[(size_t) d] = hpin[2];
+            take(d);
         }
+        drafts.resize((size_t) D);
         // the verify window
         const int T = D + 1;
         hpin[16] = x_tok;
@@ -4038,7 +4140,10 @@ struct Engine {
         if (mtp_d > 0) {
             std::vector<int32_t> fix, drafts;
             int32_t picks[16];
+            const float keep_min_p = draft_min_p;
+            draft_min_p = 0.f;   // the load's step captures the full window's graph
             spec_step(filler, fix, mtp_d, drafts, picks);
+            draft_min_p = keep_min_p;
         }
         CK(cudaStreamSynchronize(st));
         warming = false;
@@ -5237,7 +5342,7 @@ struct Serve {
             if (n_active > 0) window();
             if (spec && n_active == 0 && E.pos + E.mtp_d + 1 <= E.ctx) {
                 const int a = E.spec_step(nx, fix, E.mtp_d, drafts, picks, &stop);
-                offered += E.mtp_d;
+                offered += (long long) drafts.size();   // the drafts made (--spec-min-p can end them early)
                 accepted += a;
                 // the state now holds x and every accepted draft, whether or not the answer ends inside them (an end of
                 // answer, max_new): the held tokens say so, so a later request that continues this conversation matches them
@@ -5343,6 +5448,7 @@ int strata::qwen35::run(int argc, char** argv) {
     double expert_vram = -1.0;
     bool warm = true;
     int expert_slots = 0, batch = 0, draft_vocab = -1;
+    float spec_min_p = 0.f;
     bool serve_mode = false, graph = true, vision = false, batch_mtp = false;
     int kv_mode = KV_FP32;   // --kv: fp32 (the default), fp16, fp8 (int8) or fp4 (q4_0, rotated)
     for (int i = 1; i < argc; ++i) {
@@ -5377,6 +5483,7 @@ int strata::qwen35::run(int argc, char** argv) {
             else std::fprintf(stderr, "strata-q36: ignoring --mtp %s (this family's MTP is the GGUF's own block: --mtp N "
                                       "drafts)\n", v.c_str());
         }
+        else if (a == "--spec-min-p") spec_min_p = (float) std::atof(next().c_str());   // drafts while this sure (0: all of them)
         else if (a == "--draft-vocab") draft_vocab = std::atoi(next().c_str());   // the MTP drafts pick among the first N token ids
         else if (a == "--vision") vision = true;                                  // pictures (GENI): the encoder is strata-vision's
         else if (a == "--batch" || a == "--slots") batch = std::atoi(next().c_str());   // sessions decoding together
@@ -5556,6 +5663,7 @@ int strata::qwen35::run(int argc, char** argv) {
     E.mtp_d = m.has_mtp ? mtp_d : 0;
     if (draft_vocab < 0 && std::getenv("STRATA_Q36_DRAFT_VOCAB") != nullptr) draft_vocab = std::atoi(std::getenv("STRATA_Q36_DRAFT_VOCAB"));
     E.draft_n = std::max(0, draft_vocab);
+    E.draft_min_p = std::max(0.f, spec_min_p);
     E.bmtp = (batch_mtp || (std::getenv("STRATA_BATCH_MTP") != nullptr && std::string(std::getenv("STRATA_BATCH_MTP")) != "0")) && E.n_sess > 1 && E.mtp_d > 0;
     if (batch_mtp && !E.bmtp) std::fprintf(stderr, "strata-q36: --batch-mtp needs --batch N (2 or more) and --mtp N: ignored\n");
     if (warm) E.warmup();
@@ -5620,7 +5728,7 @@ int strata::qwen35::run(int argc, char** argv) {
             gen.push_back(nx);
             if ((int) gen.size() >= n_gen) break;
             const int a = E.spec_step(nx, fix, E.mtp_d, drafts, picks);
-            offered += E.mtp_d;
+            offered += (long long) drafts.size();
             accepted += a;
             fix.assign(drafts.begin(), drafts.begin() + a);
             for (int i = 0; i < a && (int) gen.size() < n_gen; ++i) gen.push_back(drafts[(size_t) i]);

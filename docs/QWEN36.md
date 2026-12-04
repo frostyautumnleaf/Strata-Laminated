@@ -114,7 +114,25 @@ chunk (every chat turn after the first) is one chunk either way.
 
 ## Speed and exactness
 
-Every change on the decode path gives the old kernels' bits. `STRATA_Q36_VERIFY=1 strata ... --no-graph` runs the old
+### Verify windows on the tensor cores, and drafts that stop when unsure
+
+Two optimisations ported from [Lamina](https://github.com/eddoursul/Lamina) (MIT, notices/LAMINA-MIT.txt):
+
+- Batches of 2 to 8 rows (an MTP verify window, the tail of a prompt, `--batch` slots) take their K-quant and IQ4_XS
+  products on the int8 tensor cores where Lamina's table says that is faster (NVIDIA, compute capability 8.0 and newer).
+  This is **not bit for bit** the column-by-column MMVQ: it is equal to float rounding. `STRATA_Q36_IL=exact` keeps to
+  the interleaved kernels, which are bitwise; `STRATA_Q36_IL=0` turns both off.
+- `--spec-min-p P` (off by default) ends a step's drafts before the first one whose joint probability under the draft
+  head is below `P`, so unsure drafts are neither made nor verified. It needs a file with an MTP block.
+
+> **Measured on:** RTX 5070 Ti, Qwen3.6-35B-A3B UD-Q2_K_XL. One matrix product of 2 to 8 columns: 1.5 to 2.8 times as
+> fast as the MMVQ where the table takes it (relative difference about 1e-7). A 1,011-token prompt read 4 or 8 tokens at
+> a time (`--chunk`): about 710 to 838 tok/s, with the same generated tokens. Not measured: MTP verify windows and
+> `--spec-min-p` themselves, because the file has no MTP block.
+
+### The decode path
+
+Every other change on the decode path gives the old kernels' bits. `STRATA_Q36_VERIFY=1 strata ... --no-graph` runs the old
 kernel beside each new one on the real activations and compares them bit for bit. `STRATA_Q36_OLD_KERNELS=1` switches
 the new kernels off. Gate/up for Q4_K experts uses the V2K kernels (`STRATA_EXPERT_V2K`, the default on gfx12).
 

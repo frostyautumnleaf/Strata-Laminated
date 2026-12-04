@@ -120,6 +120,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                                   COMPILE_OPTIONS "-mavx;-mno-avx2;-mno-fma;-mno-f16c")
     endif()
   endif()
+  # the Qwen3.6 verify window's tensor-core products (compute capability 8.0 and newer, checked at run time); CUDA only
+  if(STRATA_ENABLE_CUDA)
+    target_sources(strata_kernels PRIVATE src/kernels/cuda/native_mma.cu)
+    set_source_files_properties(src/kernels/cuda/native_mma.cu PROPERTIES COMPILE_OPTIONS "--use_fast_math")
+  endif()
   target_link_libraries(strata_kernels PUBLIC strata_core strata_artifact)
   # Exact gfx1100 prompt scorer (PR1825 method port): optional standalone test,
   # also available where the published source omits tests/.

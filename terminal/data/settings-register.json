@@ -55920,6 +55920,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q36_IL",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 1668,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "rollback",
+   "owner": "qwen35/q36",
+   "note": "0: verify windows on the column-by-column MMVQ; exact: the interleaved kernels only (bitwise); default: also the tensor-core kernels (equal to float rounding)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_Q36_KEEP_PACKED",
    "backends": [
     "cuda-hip"
