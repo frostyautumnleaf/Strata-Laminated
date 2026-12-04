@@ -22,7 +22,6 @@
 
 #include <cmath>
 #include <cstdint>
-#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -404,8 +403,6 @@ inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0) {
     return v;
 }
 
-inline uint64_t tensor_payload_bytes(const TensorInfo& t);   // below
-
 class GgufFile {
 public:
     explicit GgufFile(const std::string& path) : path_(path) {
@@ -417,9 +414,6 @@ public:
     GgufFile& operator=(const GgufFile&) = delete;
 
     const std::vector<TensorInfo>& tensors() const { return tensors_; }
-    /// The tensors the file itself declares (split.tensors.count counts these): fewer than tensors().size() when merged
-    /// matrices are shown as their parts (split_merged).
-    uint64_t stored_tensor_count() const { return stored_tensors_; }
     const std::map<std::string, MetaValue>& metadata() const { return meta_; }
     uint32_t version() const { return version_; }
     uint64_t data_start() const { return data_start_; }
@@ -563,89 +557,6 @@ private:
             if (n_tensors != 0) throw std::runtime_error("GGUF: data section starts past EOF");
             data_start_ = size_;
         }
-        stored_tensors_ = tensors_.size();
-        split_merged();
-    }
-
-    // llama.cpp's merged qwen4exp matrices (Unsloth's Qwen4-35B-A3B files), shown as the separate tensors this engine's
-    // layout names: attn_qkv_gate = attn_qkv + attn_gate, ssm_beta_alpha = ssm_beta + ssm_alpha, hc_{attn,ffn}_down_inject
-    // = ..._down + ..._inject.  Each is a fusion along the output dimension (llama.cpp's create_merged order) and a GGUF
-    // row is self-contained in every block type, so a part is a run of whole rows of the stored tensor: the same bytes in
-    // the same file, at an offset - nothing is copied or converted.  Trunk layers only: an in-file MTP block keeps its
-    // tensors as stored (the MTP tools read them by those names).
-    void split_merged() {
-        static const char* const kMerged[] = {"attn_qkv_gate", "ssm_beta_alpha", "hc_attn_down_inject",
-                                              "hc_ffn_down_inject"};
-        auto merged_kind = [](const std::string& name, long& layer) {
-            if (name.rfind("blk.", 0) != 0) return -1;
-            char* end = nullptr;
-            layer = std::strtol(name.c_str() + 4, &end, 10);
-            if (end == name.c_str() + 4 || *end != '.') return -1;
-            for (int k = 0; k < 4; ++k)
-                if (std::string(end + 1) == std::string(kMerged[k]) + ".weight") return k;
-            return -1;
-        };
-        bool any = false;
-        for (const auto& t : tensors_) {
-            long l = 0;
-            if (merged_kind(t.name, l) >= 0) { any = true; break; }
-        }
-        if (!any) return;
-        // the keys are in shard 1 of a split model
-        std::unique_ptr<GgufFile> first;
-        const GgufFile* keys = this;
-        if (!get("general.architecture")) {
-            const std::string p = gguf_split_paths(path_).front();
-            if (p == path_) return;
-            first = std::make_unique<GgufFile>(p);
-            keys = first.get();
-        }
-        const MetaValue* arch = keys->get("general.architecture");
-        if (!arch || arch->s != "qwen4exp") return;
-        auto key = [&](const char* name, uint64_t fallback) {
-            const MetaValue* v = keys->get(std::string("qwen4exp.") + name);
-            return v && v->is_num() ? (uint64_t) v->u : fallback;
-        };
-        const uint64_t blocks = key("block_count", 0), mtp = key("nextn_predict_layers", 0);
-        const uint64_t state = key("ssm.state_size", 0), group = key("ssm.group_count", 0), inner = key("ssm.inner_size", 0);
-        const uint64_t hc = key("hyper_connection.count", 0), rank = key("hyper_connection.low_rank", 0);
-        if (!blocks || mtp >= blocks || !state || !group || !inner || !hc || !rank)
-            throw std::runtime_error("GGUF: " + path_ + " has merged qwen4exp tensors, but not the keys that say where "
-                                     "they divide");
-        const long trunk = (long) (blocks - mtp);
-        const uint64_t rows[4][2] = {{2 * state * group + inner, inner}, {inner / state, inner / state},
-                                     {rank, hc}, {rank, hc}};
-        static const char* const kPart[4][2] = {{"attn_qkv", "attn_gate"}, {"ssm_beta", "ssm_alpha"},
-                                                {"hc_attn_down", "hc_attn_inject"}, {"hc_ffn_down", "hc_ffn_inject"}};
-        std::vector<TensorInfo> out;
-        out.reserve(tensors_.size() + 4 * (size_t) trunk);
-        std::set<std::string> names;
-        for (const auto& t : tensors_) names.insert(t.name);
-        for (const auto& t : tensors_) {
-            long layer = 0;
-            const int k = merged_kind(t.name, layer);
-            if (k < 0 || layer >= trunk) {
-                out.push_back(t);
-                continue;
-            }
-            const uint64_t total = rows[k][0] + rows[k][1];
-            const uint64_t bytes = t.shape.size() == 2 && t.shape[1] == total ? tensor_payload_bytes(t) : 0;
-            if (!bytes || bytes % total)
-                throw std::runtime_error("GGUF: " + t.name + " in " + path_ + " does not have the " +
-                                         std::to_string(total) + " rows its keys give it");
-            uint64_t at = t.offset;
-            for (int part = 0; part < 2; ++part) {
-                TensorInfo p = t;
-                p.name = "blk." + std::to_string(layer) + "." + kPart[k][part] + ".weight";
-                p.shape[1] = rows[k][part];
-                p.offset = at;
-                at += bytes / total * rows[k][part];
-                if (!names.insert(p.name).second)
-                    throw std::runtime_error("GGUF: duplicate tensor name '" + p.name + "' in " + path_);
-                out.push_back(std::move(p));
-            }
-        }
-        tensors_ = std::move(out);
     }
 
     std::string path_;
@@ -658,7 +569,6 @@ private:
 #else
     int fd_ = -1;
 #endif
-    uint64_t stored_tensors_ = 0;
     std::vector<TensorInfo> tensors_;
     std::map<std::string, MetaValue> meta_;
 };
@@ -758,7 +668,7 @@ private:
                 throw std::runtime_error("GGUF: " + g.path() + " does not declare itself shard " + std::to_string(i + 1) +
                                          " of " + std::to_string(n) + " of this model (split.count / split.no / "
                                          "split.tensors.count)");
-            tensors += g.stored_tensor_count();
+            tensors += g.tensors().size();
         }
         if (total && tensors != total->u)
             throw std::runtime_error("GGUF: the " + std::to_string(n) + " shards hold " + std::to_string(tensors) +

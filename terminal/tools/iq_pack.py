@@ -197,9 +197,8 @@ def check_split(files) -> None:
                 (total is not None and md.get("split.tensors.count") != total):
             raise ValueError(f"{g.path.name} does not declare itself shard {i + 1} of {n} of this model "
                              "(split.count / split.no / split.tensors.count)")
-    stored = sum(g.stored_tensor_count for g in files)
-    if total is not None and stored != total:
-        raise ValueError(f"the {n} shards hold {stored} tensors, but "
+    if total is not None and sum(len(g.tensors) for g in files) != total:
+        raise ValueError(f"the {n} shards hold {sum(len(g.tensors) for g in files)} tensors, but "
                          f"split.tensors.count is {total}")
 
 
@@ -280,12 +279,13 @@ def convert(name: str, type_name: str, raw: np.ndarray, compat_bf16: bool):
 def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
     """Every non-expert tensor of the model: the floats the engine reads from the pack into dense.bin in the form it
     reads them (FORM; converted when stored otherwise, see above), quantized ones served natively from the GGUF."""
+    if any(n.endswith(".attn_qkv_gate.weight") for n in model.where):
+        print("this GGUF uses llama.cpp's merged tensors (attn_qkv_gate / ssm_beta_alpha / hc_*_down_inject); "
+              "write the trunk view with terminal/tools/qwen4_split_gguf.py and pack that file")
+        return 1
     todo, problems = [], []
-    meta = model.files[0].metadata if getattr(model, "files", None) else {}
-    n_mtp = int(meta.get("qwen4exp.nextn_predict_layers", 0) or 0)
-    mtp_prefix = ("blk.%d." % (int(meta["qwen4exp.block_count"]) - n_mtp)) if n_mtp > 0 else None
     for name, (g, t, mm, p) in model.where.items():
-        if is_expert(t.name) or t.name in NOT_IN_PACK or (mtp_prefix and name.startswith(mtp_prefix)):
+        if is_expert(t.name) or t.name in NOT_IN_PACK:
             continue
         if len(t.shape) > 3:
             print("tensor %s has %d dimensions; the index holds three" % (t.name, len(t.shape)))
@@ -451,7 +451,7 @@ def expert_layout(model: Model, src: pathlib.Path):
     shards do not start their data section at the same byte, so one role's data_start must not be used for
     another's (per-role data_start as in #255, gopinath87607)."""
     T = {n: w[1] for n, w in model.where.items()}
-    meta = model.files[0].metadata if getattr(model, "files", None) else {}
+    meta = model.files[0].metadata
     exps = [n for n in T if n.startswith("blk.") and n.endswith("_exps.weight")]
     # An in-file MTP block is not a routing layer of the trunk: the engine's table has exactly n_layers entries
     # (Qwen4-35B-A3B: block_count 41, nextn_predict_layers 1 -> 40).  Its experts come from the drafter, if any.
