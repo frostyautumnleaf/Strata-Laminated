@@ -360,29 +360,31 @@ class GgufBuild(unittest.TestCase):
             td = Path(td)
             folder = td / "models" / FAM
             folder.mkdir(parents=True)
-            for name in (F.GGUF_TRUNK_VIEW, self.G["shard2"][0], self.G["mmproj"][0]):
+            for name in (self.G["shard1"][0], self.G["shard2"][0], self.G["mmproj"][0]):
                 (folder / name).write_bytes(b"x")
             (folder / F.GGUF_MTP_RT).mkdir()
             tok = td / "packs" / "qwen4-35b-a3b-ud-q4_k_xl" / "tokenizer"
             tok.mkdir(parents=True)
             (tok / "tokenizer.json").write_text("{}", encoding="utf-8")
+            (tok / "vocab.json").write_text("{}", encoding="utf-8")
+            (tok.parent / "native_experts.txt").write_text("# absolute offsets in " + self.G["shard1"][0] + "\n", encoding="utf-8")
             cfg, problems = adopt.plan(family=FAM, model="UD-Q4_K_XL", model_dir=folder, data_dir=td, src=td, context=32768, kv=None, model_name="qwen4-35b-a3b-ud-q4_k_xl",
                                        family_def={}, log=td / "x.log", backend="cuda", pack_name="qwen4-35b-a3b-ud-q4_k_xl")
             self.assertEqual(problems, [])
             self.assertEqual(cfg["exe"], "component:strata-q4-lite")                 # the GGUF build runs on the component's own program (`strata`): the reference is the plain one, byte for byte as before
-            self.assertEqual(value(cfg["args"], "--native"), str(folder / F.GGUF_TRUNK_VIEW))
-            self.assertEqual(value(cfg["args"], "--native-dense-gguf"), str(folder / F.GGUF_TRUNK_VIEW))
+            self.assertEqual(value(cfg["args"], "--native"), str(folder / self.G["shard1"][0]))
+            self.assertNotIn("--native-dense-gguf", cfg["args"])
             self.assertEqual(value(cfg["args"], "--ple-gguf"), str(folder / self.G["shard2"][0]))
             self.assertNotIn("--vision", cfg["args"])            # pictures need the engine package's strata-vision: only setup writes the "vision" section
             self.assertEqual(value(cfg["args"], "--expert-profile"), str(folder / F.GGUF_PROFILE_FILE))
             self.assertEqual(value(cfg["args"], "--spec"), "2")
             self.assertEqual(cfg[F.MTP_CONFIG_KEY], str(folder / F.GGUF_MTP_RT))
             self.assertNotIn("--mtp", cfg["args"])
-            (folder / F.GGUF_TRUNK_VIEW).unlink()
+            (folder / self.G["shard1"][0]).unlink()
             cfg2, problems2 = adopt.plan(family=FAM, model="UD-Q4_K_XL", model_dir=folder, data_dir=td, src=td, context=32768, kv=None, model_name="m", family_def={}, log=td / "x.log",
                                          backend="cuda", pack_name="qwen4-35b-a3b-ud-q4_k_xl")
             self.assertIsNone(cfg2)
-            self.assertIn(F.GGUF_TRUNK_VIEW, problems2[0])
+            self.assertIn(self.G["shard1"][0], problems2[0])
 
     @mock.patch.dict(F.LOOP_READY, ALL_READY)          # the engine supports Loop: the behaviour of the switch on
     def test_the_plan_counts_the_shards_the_sidecar_and_the_reader(self):
@@ -492,33 +494,36 @@ class Quants(unittest.TestCase):
                     cfg = R.derive_config(base, chosen, bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")
                     self.assertEqual(cfg[F.LOOP_CONFIG_KEY], str(td / F.LOOP_FILE), b)
 
-    def test_adopt_finds_each_quant_by_its_own_trunk_view_and_the_shared_shard_2(self):
+    def test_adopt_finds_each_quant_by_its_own_shard_1_and_the_shared_shard_2(self):
         for b in F.GGUF_BUILDS:
             with self.subTest(build=b), tempfile.TemporaryDirectory() as td:
                 td = Path(td)
                 folder = td / "models" / FAM
                 folder.mkdir(parents=True)
-                for name in (F.gguf_trunk_view(b), F.GGUF_FILES["shard2"][0], F.GGUF_FILES["mmproj"][0]):
+                shard1 = F.GGUF_QUANTS[b]["shard1"][0]
+                for name in (shard1, F.GGUF_FILES["shard2"][0], F.GGUF_FILES["mmproj"][0]):
                     (folder / name).write_bytes(b"x")
                 (folder / F.GGUF_MTP_RT).mkdir()
                 tag = F.model_key(b)
                 tok = td / "packs" / tag / "tokenizer"
                 tok.mkdir(parents=True)
                 (tok / "tokenizer.json").write_text("{}", encoding="utf-8")
+                (tok / "vocab.json").write_text("{}", encoding="utf-8")
+                (tok.parent / "native_experts.txt").write_text("# absolute offsets in " + shard1 + "\n", encoding="utf-8")
                 cfg, problems = adopt.plan(family=FAM, model=b, model_dir=folder, data_dir=td, src=td, context=1048576, kv=None, model_name=tag, family_def={}, log=td / "x.log", backend="cuda",
                                            pack_name=tag)
                 self.assertEqual(problems, [], b)
-                self.assertEqual(value(cfg["args"], "--native"), str(folder / F.gguf_trunk_view(b)))
+                self.assertEqual(value(cfg["args"], "--native"), str(folder / shard1))
                 self.assertEqual(value(cfg["args"], "--ple-gguf"), str(folder / F.GGUF_FILES["shard2"][0]))
                 self.assertEqual(value(cfg["args"], "--max-context"), "1048576")
                 self.assertEqual(cfg["model_name"], tag)
                 self.assertEqual(cfg["exe"], "component:strata-q4-lite")
                 self.assertEqual(F.build_of_model_name(cfg["model_name"]), b)
-                (folder / F.gguf_trunk_view(b)).unlink()
+                (folder / shard1).unlink()
                 cfg2, problems2 = adopt.plan(family=FAM, model=b, model_dir=folder, data_dir=td, src=td, context=32768, kv=None, model_name=tag, family_def={}, log=td / "x.log", backend="cuda",
                                              pack_name=tag)
                 self.assertIsNone(cfg2)
-                self.assertIn(F.gguf_trunk_view(b), problems2[0])
+                self.assertIn(shard1, problems2[0])
 
     def test_the_notices_name_the_quant_and_size_the_memory_per_quant(self):
         for b in F.GGUF_BUILDS:

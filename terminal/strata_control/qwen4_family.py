@@ -349,11 +349,11 @@ GGUF_REVISION = "85a51187d937d87d799be9a10fa30732ee31432c"   # pinned by Q4-GGUF
 #: size of the prepared trunk view (qwen4_split_gguf) and `pack` the iq_pack output, `extra_gb` the disk the install writes beyond the download (trunk view + pack + the drafter runtime), `vram_min_gib` the
 #: card that holds the trunk (below it the rest streams from RAM: a warning, never a block), `top1`/`kl` the golden probe against BF16.  trunk_view for UD-IQ4_XS is an ESTIMATE (not run); every other number was measured.
 GGUF_QUANTS = {
-    "UD-Q4_K_XL": {"title": "UD-Q4_K_XL (Unsloth GGUF)", "hint": "the default Unsloth pick", "top1": 0.9769, "kl": 0.0153, "vram_min_gib": 22.0, "extra_gb": 27.0, "trunk_view": 24_125_226_112, "pack": 782_000_000,
+    "UD-Q4_K_XL": {"title": "UD-Q4_K_XL (Unsloth GGUF)", "hint": "the default Unsloth pick", "top1": 0.9769, "kl": 0.0153, "vram_min_gib": 22.0, "extra_gb": 2.0, "trunk_view": 24_125_226_112, "pack": 782_000_000,
                    "shard1": ("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", 24_719_106_144, "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8")},
-    "UD-IQ4_XS": {"title": "UD-IQ4_XS (Unsloth GGUF)", "hint": "faster, fits fully on a 24 GB card", "top1": 0.9705, "kl": 0.0207, "vram_min_gib": 20.0, "extra_gb": 23.0, "trunk_view": 20_000_000_000, "pack": 800_000_000,
+    "UD-IQ4_XS": {"title": "UD-IQ4_XS (Unsloth GGUF)", "hint": "faster, fits fully on a 24 GB card", "top1": 0.9705, "kl": 0.0207, "vram_min_gib": 20.0, "extra_gb": 2.0, "trunk_view": 20_000_000_000, "pack": 800_000_000,
                   "shard1": ("Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", 20_516_282_464, "513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c")},
-    "UD-IQ3_XXS": {"title": "UD-IQ3_XXS (Unsloth GGUF)", "hint": "the smallest, for 12 to 16 GB cards", "top1": 0.9644, "kl": 0.0337, "vram_min_gib": 16.0, "extra_gb": 19.5, "trunk_view": 16_728_177_792, "pack": 819_744_211,
+    "UD-IQ3_XXS": {"title": "UD-IQ3_XXS (Unsloth GGUF)", "hint": "the smallest, for 12 to 16 GB cards", "top1": 0.9644, "kl": 0.0337, "vram_min_gib": 16.0, "extra_gb": 2.0, "trunk_view": 16_728_177_792, "pack": 819_744_211,
                    "shard1": ("Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf", 17_214_963_808, "5dd9d1b30830d9573649aa1d2d2e5a6533e2f6c8eba27bd6e042c6a2adb50ecb")},
 }
 #: the files every quant shares, by role -> (local name, bytes, sha256).  Shard 2 (the PLE / n-gram table, IQ4_NL) is BYTE-IDENTICAL in all three quants: ONE local name and one download per folder (it keeps the
@@ -579,6 +579,48 @@ def gguf_trunk_view(build=None) -> str:
     return GGUF_TRUNK_VIEW if q == GGUF_BUILD else GGUF_TRUNK_VIEW.replace(".gguf", "-" + q + ".gguf")
 
 
+def gguf_model_file(folder, build=None):
+    """What the engine reads of a quant: Unsloth's shard 1 as published (it finds shard 2 beside it).  No copy of the model
+    is written: the GGUF reader shows the file's merged matrices as their parts, in place."""
+    from pathlib import Path
+    return Path(folder) / gguf_files(build)["shard1"][0]
+
+
+def gguf_pack_current(pack, shard1) -> bool:
+    """Is `pack` a finished pack of this shard 1?  Its expert table holds offsets into the file it was made from, so one made
+    from the older split copy (trunk40.gguf) is not."""
+    from pathlib import Path
+    try:
+        with open(Path(pack) / "native_experts.txt", encoding="utf-8", errors="replace") as f:
+            head = f.readline()
+    except OSError:
+        return False
+    return Path(shard1).name in head and (Path(pack) / "tokenizer" / "vocab.json").exists()
+
+
+def gguf_build_of_shards(shards) -> str | None:
+    """The quant of a person's own Unsloth files (--model-path), or None: two shards of a qwen4exp file with Qwen4-35B-A3B's
+    shape, whose shard 1 has a quant's published name or exact size."""
+    from pathlib import Path
+    paths = [Path(p) for p in shards]
+    if len(paths) != 2:
+        return None
+    try:
+        from tools.gguf_reader import GGUFFile
+        meta = GGUFFile(paths[0]).metadata
+        shape = tuple(int(meta["qwen4exp." + k]) for k in ("embedding_length", "block_count", "expert_count"))
+        size = paths[0].stat().st_size
+    except (OSError, KeyError, TypeError, ValueError):
+        return None
+    if meta.get("general.architecture") != "qwen4exp" or shape != (2048, 41, 256):
+        return None
+    for build in GGUF_BUILDS:
+        name, bytes_, _sha = GGUF_QUANTS[build]["shard1"]
+        if paths[0].name == name or size == bytes_:
+            return build
+    return None
+
+
 def gguf_title(build=None) -> str:
     return GGUF_QUANTS[_quant(build)]["title"]
 
@@ -636,9 +678,9 @@ def kv_resident_args(vram_gb, ram_gb, ctx, *, unified: bool = False, kv: str = "
 
 
 def gguf_engine_args(trunk, ple_shard, *, pack=None, profile=None, mtp_rt=None, vision=None, loop=None, ctx=None, kv=None, spec_k=None, vram_gb=None, ram_gb=None, unified: bool = False, backend=None) -> list[str]:
-    """The engine's arguments of the GGUF build: --native trunk40.gguf --native-dense-gguf trunk40.gguf --ple-gguf <shard 2>, plus --mtp <rt> --spec 4 when the sidecar is on,
+    """The engine's arguments of the GGUF build: --native <shard 1> --ple-gguf <shard 2>, plus --mtp <rt> --spec 4 when the sidecar is on,
     and --kv-resident N (the elastic KV) when the card and the RAM are given and the context is 64K or more (kv_resident_args).  `--kv` is left out on a Mac (`backend` "metal": the Metal engine stores int8 only and ignores the flag)."""
-    out = (["--pack", str(pack)] if pack else []) + ["--native", str(trunk), "--native-dense-gguf", str(trunk), "--ple-gguf", str(ple_shard)]
+    out = (["--pack", str(pack)] if pack else []) + ["--native", str(trunk), "--ple-gguf", str(ple_shard)]
     if profile:
         out += ["--expert-profile", str(profile)]
     out += GGUF_RUN_ARGS

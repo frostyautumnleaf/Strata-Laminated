@@ -11391,15 +11391,13 @@ def qwen4_gguf_tool(rel: str, what: str, build: str | None = None) -> Path:
 
 
 def qwen4_gguf_prepare(folder: Path, shard1: Path, pack: Path, build: str | None = None) -> Path:
-    """Step 6 of a GGUF build: the 40-block trunk view (tools/qwen4_split_gguf.py writes it beside the shards; its own name per quant, qwen4_family.gguf_trunk_view), then the pack (tools/iq_pack.py: the experts
-    as the GGUF stores them, and the tokenizer).  Each is skipped when it is already there.  Returns the trunk file."""
-    trunk = folder / qwen4_family.gguf_trunk_view(build)
-    if not (trunk.is_file() and trunk.stat().st_size > 0 and trunk.stat().st_mtime >= shard1.stat().st_mtime):
-        say("  Preparing the trunk view of the model for the engine (a few minutes, one time) ...")
-        run([sys.executable, str(qwen4_gguf_tool(qwen4_family.GGUF_SPLIT_TOOL, "prepares the " + (build or qwen4_family.GGUF_BUILD) + " file for the engine", build)), "--gguf", str(shard1), "--out", str(trunk)])
-    if not (pack / "native_experts.txt").exists() or not (pack / "tokenizer" / "vocab.json").exists():
-        run([sys.executable, str(ROOT / "tools" / "iq_pack.py"), "--gguf", str(trunk), "--out", str(pack), "--compat-bf16"])
-    return trunk
+    """Step 6 of a GGUF build: the pack (tools/iq_pack.py: the experts as the GGUF stores them, and the tokenizer), made from
+    Unsloth's shard 1 as published - no split copy of the model is written.  Skipped when it is already there.  Returns the file
+    the engine is started on."""
+    if not qwen4_family.gguf_pack_current(pack, shard1):
+        say("  Preparing the model for the engine (a few minutes, one time) ...")
+        run([sys.executable, str(ROOT / "tools" / "iq_pack.py"), "--gguf", str(shard1), "--out", str(pack), "--compat-bf16"])
+    return shard1
 
 
 def qwen4_gguf_mtp_rt(folder: Path) -> Path | None:
@@ -11437,9 +11435,8 @@ def qwen4_gguf_mtp_rt(folder: Path) -> Path | None:
 
 def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *, model, ctx, tag, folder, own, backend, vram_gib, ram_gib, unified, vision, mtp_mode, effort, loop_on, ple_asked, kv=None):
     """Steps 2-7 for a GGUF build of Qwen4-35B-A3B (`model`: UD-Q4_K_XL, UD-IQ4_XS or UD-IQ3_XXS, Unsloth's quants, community-supported), run by the same engine of the shape q4_lite: the two shards (shard 2 holds
-    the PLE table, the same file for every quant: no separate PLE download), the picture reader and the MTP drafter when wanted, the trunk view and the pack prepared at install, the engine arguments from
+    the PLE table, the same file for every quant: no separate PLE download), the picture reader and the MTP drafter when wanted, the pack prepared at install, the engine arguments from
     qwen4_family.gguf_engine_args (the same for every quant)."""
-    qwen4_gguf_tool(qwen4_family.GGUF_SPLIT_TOOL, "prepares the " + model + " file for the engine", model)       # before anything is downloaded
     if ple_asked:
         warn(f"--ple does not apply to {model}: its second file holds the PLE table")
     kv = kv or qwen4_family.kv_default(model)
@@ -11466,9 +11463,8 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     if mtp_mode != "off" and not (folder / qwen4_family.GGUF_MTP_RT / "dense.bin").is_file():
         left += (qwen4_fit.GGUF_MTP_FETCH_BYTES + qwen4_fit.GGUF_MTP_BYTES) / 1e9      # the draft layer is built at install: the fetched tensors (temporary) and the runtime
     extra_gb = qwen4_fit.gguf_quant(model)["extra_gb"]
-    if not (folder / qwen4_family.gguf_trunk_view(model)).is_file():
-        left += extra_gb                                             # the trunk view (24.1 GB for UD-Q4_K_XL), the pack and the MTP runtime are written at install
-        say(f"  The install also writes about {extra_gb:.0f} GB of prepared files beside the download.")
+    left += extra_gb                                                 # the pack and the MTP runtime are written at install
+    say(f"  The install also writes about {extra_gb:.0f} GB of prepared files.")
     free = free_gb(folder) if folder.exists() or folder.parent.exists() else None
     if left and free is not None and free < left:
         fail(f"not enough free disk space in {folder}: need ~{left:.0f} GB, {free:.0f} GB free", ("use --data-dir on a bigger drive (strata launch --data-dir)" if CONTROL else "use --models-dir on a bigger drive"))
@@ -11500,7 +11496,7 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     data, _ = data_folder_for(a)
     pack = data / "packs" / tag.lower()
     trunk = qwen4_gguf_prepare(folder, shard1, pack, model)
-    ok(f"model prepared: {trunk}")
+    ok(f"model prepared: {pack}")
     tokdir = pack / "tokenizer"
     if not (tokdir / "vocab.json").is_file():
         tokdir = qwen4_tokenizer_dir(trunk, tokdir, None, folder) or tokdir

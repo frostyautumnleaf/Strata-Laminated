@@ -1139,6 +1139,13 @@ def plan_import(raw_path: str) -> dict:
             candidate["launch_only"] = True
             messages.append(f'Hy4-Flash GGUF runs from the terminal in this release: strata launch --family hy4-flash --model-path "{shards[0]}"')
     if candidate is None and metadata is not None and not issues and metadata["architecture"] == "qwen4exp":
+        from strata_control import qwen4_family
+        q4 = qwen4_family.gguf_build_of_shards(shards)           # Unsloth's Qwen4-35B-A3B files, used as published
+        if q4 is not None:
+            candidate = {"family": qwen4_family.FAMILY, "model": q4, "basis": "published_file_name",
+                         "expected_expert_types": sorted(observed_experts), "expected_tensor_count": observed_tensor_count,
+                         "setup_args_hint": ["--family", qwen4_family.FAMILY, "--model", q4, "--gguf-dir", str(shards[0].parent)]}
+    if candidate is None and metadata is not None and not issues and metadata["architecture"] == "qwen4exp":
         candidate = _candidate_by_header(shards, observed_tensor_count, observed_payload, observed_experts)
         if candidate is None:
             candidate = _candidate_by_layout(shards, observed_tensor_count, observed_payload, observed_experts)

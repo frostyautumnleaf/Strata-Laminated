@@ -3307,6 +3307,12 @@ class Runner:
                             (f"Prepare pack in {pack}." if missing else f"Use prepared pack {pack}.")}
         st = self.model_state()
         parts = [{"kind": p.kind, "label": p.label, "gb": round(p.gb, 1)} for p in st.parts if p.gb >= 0.05]     # a part already on disk is not a download
+        if s.family == "qwen4-35b-a3b" and s.model_path:       # the person's own Unsloth files: setup takes the picture reader beside them
+            from strata_control import qwen4_family
+            own_dir = Path(s.model_path)
+            own_dir = own_dir if own_dir.is_dir() else own_dir.parent
+            if (own_dir / qwen4_family.GGUF_FILES["mmproj"][0]).is_file():
+                parts = [p for p in parts if p["kind"] != "mmproj"]
         row = self.row()
         helpers = s.family in modelstate.HELPER_FAMILIES
         wants_pictures = s.vision not in (None, "off") and row is not None and bool(row.images)

@@ -538,7 +538,7 @@ class GgufBuild(unittest.TestCase):
         self.assertEqual(rc, 0)
         cfg = w["cfg"]
         folder = root / "models" / "qwen4-35b-a3b"
-        trunk = folder / qwen4_family.GGUF_TRUNK_VIEW
+        trunk = folder / qwen4_family.GGUF_FILES["shard1"][0]          # Unsloth's shard 1 as published: no split copy is written
         shard2 = folder / qwen4_family.GGUF_FILES["shard2"][0]
         mmproj = folder / qwen4_family.GGUF_FILES["mmproj"][0]
         pack = root / "data" / "packs" / "qwen4-35b-a3b-ud-q4_k_xl"
@@ -553,11 +553,11 @@ class GgufBuild(unittest.TestCase):
         self.assertEqual(cfg[qwen4_family.MTP_MODE_KEY], "auto")
         self.assertEqual(cfg["tokenizer"], str(root / "data" / "packs" / "qwen4-35b-a3b-ud-q4_k_xl" / "tokenizer"))
         tools = [Path(next(x for x in c if x.endswith(".py"))).name for c in ran]
-        self.assertEqual(tools, ["qwen4_split_gguf.py", "iq_pack.py", "mtp_fetch.py", "mtp_pack.py", "mtp_rt.py"])          # the BF16 route, in order
-        self.assertEqual(ran[2][ran[2].index("--repo") + 1], f"https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/{qwen4_family.HF_REVISION}/")      # the PINNED revision, public Hugging Face
-        self.assertIn("q8_0", ran[3])
+        self.assertEqual(tools, ["iq_pack.py", "mtp_fetch.py", "mtp_pack.py", "mtp_rt.py"])          # the BF16 route, in order
+        self.assertEqual(ran[1][ran[1].index("--repo") + 1], f"https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/{qwen4_family.HF_REVISION}/")      # the PINNED revision, public Hugging Face
+        self.assertIn("q8_0", ran[2])
         self.assertFalse((root / "models" / "qwen4-35b-a3b" / qwen4_family.GGUF_MTP_WORKDIR).exists())                       # the fetched tensors are removed once the runtime is built
-        self.assertEqual(ran[0][2:], ["--gguf", str(folder / qwen4_family.GGUF_FILES["shard1"][0]), "--out", str(trunk)])
+        self.assertEqual(ran[0][2:], ["--gguf", str(trunk), "--out", str(pack), "--compat-bf16"])
         self.assertNotIn("PLE", " ".join(downloaded))                          # shard 2 holds the PLE table: no separate download
         self.assertEqual(len(downloaded), 3)                                   # two shards and the picture reader: the 1.95 GB Unsloth MTP file is not downloaded any more
         self.assertFalse(any("mtp-Qwen4-35B-A3B-Q8_0" in u for u in downloaded), downloaded)
@@ -571,8 +571,7 @@ class GgufBuild(unittest.TestCase):
                 self.assertEqual(rc, 0)
                 cfg, low = w["cfg"], quant.lower()
                 folder = root / "models" / "qwen4-35b-a3b"
-                trunk = folder / qwen4_family.gguf_trunk_view(quant)
-                self.assertEqual(trunk.name, f"trunk40-{quant}.gguf")                               # its own trunk view: two quants share one folder
+                trunk = folder / qwen4_family.GGUF_QUANTS[quant]["shard1"][0]                      # its own shard 1: two quants share one folder
                 shard2 = folder / qwen4_family.GGUF_FILES["shard2"][0]                              # the ONE shard 2 of every quant
                 mmproj = folder / qwen4_family.GGUF_FILES["mmproj"][0]
                 pack = root / "data" / "packs" / f"qwen4-35b-a3b-{low}"
@@ -586,9 +585,8 @@ class GgufBuild(unittest.TestCase):
                 self.assertEqual(cfg["args"][cfg["args"].index("--kv") + 1], "int8")                            # int8 K/V like UD-Q4_K_XL
                 self.assertEqual(cfg["args"][cfg["args"].index("--spec") + 1], "2")
                 tools = [Path(next(x for x in c if x.endswith(".py"))).name for c in ran]
-                self.assertEqual(tools, ["qwen4_split_gguf.py", "iq_pack.py", "mtp_fetch.py", "mtp_pack.py", "mtp_rt.py"])
-                self.assertEqual(ran[0][2:], ["--gguf", str(folder / qwen4_family.GGUF_QUANTS[quant]["shard1"][0]), "--out", str(trunk)])
-                self.assertEqual(ran[1][ran[1].index("--gguf") + 1], str(trunk))
+                self.assertEqual(tools, ["iq_pack.py", "mtp_fetch.py", "mtp_pack.py", "mtp_rt.py"])
+                self.assertEqual(ran[0][ran[0].index("--gguf") + 1], str(trunk))
                 self.assertEqual(len(downloaded), 3)                                                          # shard 1 of this quant, the shared shard 2, the picture reader
                 self.assertTrue(any(u.endswith(f"/{quant}/Qwen4-35B-A3B-{quant}-00001-of-00002.gguf") for u in downloaded), downloaded)
                 self.assertTrue(any(u.endswith("/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf") for u in downloaded), downloaded)      # shard 2: one file, fetched once
@@ -673,12 +671,10 @@ class GgufBuild(unittest.TestCase):
                 files = M.expected_files(setup, "qwen4-35b-a3b", b, Path(d), True)
                 self.assertEqual([Path(f["path"]).name for f in files], [qwen4_family.GGUF_QUANTS[b]["shard1"][0], qwen4_family.GGUF_FILES["shard2"][0], qwen4_family.GGUF_FILES["mmproj"][0]])
 
-    def test_without_the_split_tool_it_stops_in_one_sentence_before_any_download(self):
-        with mock.patch.object(setup, "fail", side_effect=SystemExit(1)) as fail:
-            with self.assertRaises(SystemExit):
-                self.run_install(tools=())
-        self.assertIn("qwen4_split_gguf.py", fail.call_args[0][0])
-        self.assertIn("not in this Strata yet", fail.call_args[0][0])
+    def test_no_split_tool_is_needed_or_run(self):
+        rc, _, _, ran, _, _ = self.run_install(tools=("mtp",))
+        self.assertEqual(rc, 0)
+        self.assertNotIn("qwen4_split_gguf.py", " ".join(x for c in ran for x in c))
 
     def test_without_the_mtp_tool_mtp_is_off_and_the_install_goes_on(self):
         rc, w, says, ran, _, _ = self.run_install(tools=("split",))

@@ -317,19 +317,21 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
         if backend:
             cfg["backend"] = backend
         return cfg, []
-    if family == "qwen4-35b-a3b" and _is_qwen4_gguf(model):      # the GGUF builds (UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS): Unsloth's file, prepared by setup (the trunk view next to the shards, then the MTP rt folder)
+    if family == "qwen4-35b-a3b" and _is_qwen4_gguf(model):      # the GGUF builds (UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS): Unsloth's files as published (setup makes the pack, then the MTP rt folder)
         from strata_control import qwen4_family
         folder = Path(model_dir)
-        trunk = folder / qwen4_family.gguf_trunk_view(model)
+        trunk = qwen4_family.gguf_model_file(folder, model)
         shard2 = folder / qwen4_family.GGUF_FILES["shard2"][0]
         tag = (pack_name or (qwen4_family.TAG + model)).lower()
         tokenizer = Path(data_dir) / "packs" / tag / "tokenizer"
         if not trunk.is_file():
-            problems.append(f"{qwen4_family.gguf_trunk_view(model)} (the prepared view of the model) is not in {folder}: setup writes it from the two Unsloth files")
+            problems.append(f"{trunk.name} is not in {folder}")
         if not shard2.is_file():
             problems.append(f"{shard2.name} (it holds the PLE table) is not in {folder}")
         if not any((tokenizer / n).is_file() for n in ("vocab.json", "tokenizer.json", "tiktoken.model")):
             problems.append(f"the tokenizer {tokenizer} is missing")
+        if not problems and not qwen4_family.gguf_pack_current(Path(data_dir) / "packs" / tag, trunk):
+            problems.append(f"the pack of {trunk.name} is not prepared yet (setup makes it)")
         if problems:
             return None, problems
         places = [folder, Path(data_dir) / "models" / qwen4_family.FAMILY]

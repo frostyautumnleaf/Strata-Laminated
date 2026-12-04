@@ -46,6 +46,23 @@ class MergedTensors(unittest.TestCase):
         self.assertNotIn("blk.0.attn_qkv_gate.weight", got)
         self.assertIn("blk.1.attn_qkv_gate.weight", got)   # the in-file MTP block stays as stored
 
+    def test_own_qwen4_35b_files_are_recognised_by_shape_and_name(self):
+        sys.path.insert(0, str(HERE.parent))
+        from strata_control import qwen4_family
+        with tempfile.TemporaryDirectory() as d:
+            for name, blocks, want in (("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", 41, "UD-Q4_K_XL"),
+                                       ("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", 49, None), ("other.gguf", 41, None)):
+                path = pathlib.Path(d) / name
+                w = gguf.GGUFWriter(str(path), arch="qwen4exp")
+                for key, v in (("embedding_length", 2048), ("block_count", blocks), ("expert_count", 256)):
+                    w.add_key_value("qwen4exp." + key, v, gguf.GGUFValueType.UINT32)
+                w.add_tensor("x.weight", np.zeros((1, 8), dtype=np.float32))
+                w.write_header_to_file()
+                w.write_kv_data_to_file()
+                w.write_tensors_to_file()
+                w.close()
+                self.assertEqual(qwen4_family.gguf_build_of_shards([path, path]), want, (name, blocks))
+
 
 if __name__ == "__main__":
     unittest.main()
