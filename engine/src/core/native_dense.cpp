@@ -39,7 +39,13 @@ uint64_t alloc_bytes(uint64_t bytes) {
     return bytes < kSmallAlloc ? bytes : (bytes + kAllocGranule - 1) / kAllocGranule * kAllocGranule;
 }
 int g_layer_lb = -1, g_layer_le = -1;   // set_layer_range; -1: every layer
+/// A tensor of a block past the model's layers: the in-file MTP block of a published file (Qwen4-35B-A3B's blk.40).
+/// The trunk loader has no table entry for it and does not read it.
+bool past_trunk(const std::string& name) {
+    return name.rfind("blk.", 0) == 0 && std::atoi(name.c_str() + 4) >= (int) kCompiledGeometry.n_layers;
+}
 bool in_range(const std::string& name) {
+    if (past_trunk(name)) return false;
     if (g_layer_lb < 0 || name.rfind("blk.", 0) != 0) return true;
     const int l = std::atoi(name.c_str() + 4);
     return l >= g_layer_lb && l < g_layer_le;
@@ -225,8 +231,8 @@ bool NativeDense::served_names(const std::vector<std::string>& shards, bool incl
         for (const auto& path : shards) {
             strata::GgufFile gguf(path);
             for (const auto& tensor : gguf.tensors())
-                if (eligible(tensor, include_ple_key) && strata::kernels::native_mmvq_supported(tensor.type) &&
-                    tensor.shape.size() == 2)
+                if (eligible(tensor, include_ple_key) && !past_trunk(tensor.name) &&
+                    strata::kernels::native_mmvq_supported(tensor.type) && tensor.shape.size() == 2)
                     out.insert(tensor.name);
         }
         return true;
@@ -267,7 +273,7 @@ bool NativeDense::weight_bytes_for(const std::vector<std::string>& shards, Weigh
                             total += alloc_bytes((uint64_t) found->second.ne0 / 32 * 34 * (uint64_t) found->second.ne1);
                     }
                 }
-                if (!eligible(tensor, include_ple_key)) continue;
+                if (!eligible(tensor, include_ple_key) || past_trunk(tensor.name)) continue;
                 if (tensor.name.rfind("blk.", 0) == 0 && tensor.name.find("ple") == std::string::npos) {   // `load` takes the PLE key on every stage
                     const long l = std::strtol(tensor.name.c_str() + 4, nullptr, 10);
                     if (l < lb || l >= le) continue;

@@ -1,7 +1,7 @@
 # Qwen4-35B-A3B on 3x Tesla V100 (q4_lite)
 
 Qwen4-35B-A3B is the first public model on the `qwen4exp` architecture at the `q4_lite` shape.  The engine has the
-shape (`-DSTRATA_GEOMETRY=q4_lite`); the published GGUF needs three conversions first.  This page is the recipe that
+shape (`-DSTRATA_GEOMETRY=q4_lite`); Unsloth's published files are used as they are (section 2).  This page is the recipe that
 ran on 3x V100-PCIE-16GB (GPUs 1-3, 48 GiB total), CUDA 12.6, engine 0.1.73.
 
 ## 1. Build
@@ -14,49 +14,42 @@ cmake -S engine -B build-q4lite -G Ninja -DCMAKE_BUILD_TYPE=Release \
 cmake --build build-q4lite --target strata -j 10
 ```
 
-## 2. The trunk view and the pack
+## 2. The pack
 
-The published file is `block_count` 41 (40 trunk + the in-file MTP block `blk.40`) and uses llama.cpp's merged
-tensors.  Write the 40-block trunk view, then pack it:
+Unsloth's files are used as published (UD-Q4_K_XL and the other UD quants of the same layout): no converted copy of the
+model is written.  The pack is the usual small index beside it, as for Unsloth's Flash-Next files:
 
 ```sh
-python terminal/tools/qwen4_split_gguf.py \
-    --gguf Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
-    --out  qwen4-35b-a3b-trunk40.gguf
-
 python terminal/tools/iq_pack.py \
-    --gguf qwen4-35b-a3b-trunk40.gguf --out pack-trunk40 --compat-bf16
+    --gguf Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --out pack-q4-35b --compat-bf16
 ```
 
-`qwen4_split_gguf.py` cuts `block_count`, `nextn_predict_layers`, `compress_ratios` and `recurrent_layers` to the
-trunk and splits `attn_qkv_gate` / `ssm_beta_alpha` / `hc_*_down_inject` along the output dimension in llama.cpp's
-order.  A quantized row is self-contained, so the parts are byte-exact slices of the source - Q8_0/Q5_K/Q4_K/IQ4_XS
-bytes are not re-quantized.  The PLE/engram table (`per_layer_token_embd.weight`, 11.5 GB, IQ4_NL) stays in the
-original shard 2 and is read with `--ple-gguf`.
+The published file is `block_count` 41 (40 trunk + the in-file MTP block `blk.40`) and uses llama.cpp's merged tensors
+(`attn_qkv_gate`, `ssm_beta_alpha`, `hc_*_down_inject`).  The engine and the packer show each merged trunk tensor as its
+parts, in place: a part is a run of whole rows of the stored tensor, the same bytes at an offset.  `blk.40` stays as
+stored and is not packed.
+
+(`terminal/tools/qwen4_split_gguf.py`, which wrote a split 40-block copy of the file, is no longer needed.)
 
 ## 3. Run
 
 ```JSON
 {
  "exe": "build-q4lite/strata",
- "args": ["--pack", "pack-trunk40",
-          "--native", "qwen4-35b-a3b-trunk40.gguf",
-          "--native-dense-gguf", "qwen4-35b-a3b-trunk40.gguf",
-          "--ple-gguf", "Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",
+ "args": ["--pack", "pack-q4-35b",
+          "--native", "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
           "--expert-profile", "expert-profile.bin",
           "--expert-cache", "auto", "--prefill", "4096",
           "--max-context", "32768", "--kv", "fp16",
           "--spec", "2", "--vram-reserve-mib", "512"],
- "gpu": [1, 2, 3], "layer_split": "auto",
- "env": {"CUDA_DEVICE_ORDER": "PCI_BUS_ID", "STRATA_NO_ARENA_THP": "1"}
+ "env": {"STRATA_NO_ARENA_THP": "1"}
 }
 ```
 
-`--native-dense-gguf` must name the trunk view: with only `--native` the engine adds the `--ple-gguf` file to the
-dense list as well, and every tensor it holds twice is refused as a duplicate.  `--ple-gguf` is **shard 2** (the
-file that holds `per_layer_token_embd.weight`), not shard 1.
+`--native` names shard 1; the engine finds the other shard and the n-gram table (`per_layer_token_embd.weight`) in it.
 
 The expert profile is a uniform 40 x 256 ranking (the pack's table; `tools/make_profile.py --no-base --n-layer 40 --n-expert 256`).
+On one card add no `gpu` / `layer_split` keys; the 3x V100 runs below used `"gpu": [1, 2, 3], "layer_split": "auto"`.
 
 ## 4. Measured
 
@@ -207,7 +200,7 @@ Run it on the CPU and keep it resident (no VRAM, no unload between pictures):
 "vision": {
   "exe": "build-vision/bin/strata-vision",
   "mmproj": "mmproj-BF16.gguf",
-  "model": "qwen4-35b-a3b-trunk40.gguf",
+  "model": "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
   "gpu": false, "max_tokens": 300, "threads": 28
 }
 ```

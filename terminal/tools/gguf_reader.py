@@ -16,6 +16,7 @@ if sys.platform == "win32":
 
 import dataclasses
 import os
+import re
 import pathlib
 import struct
 from typing import Any
@@ -93,6 +94,55 @@ _META_FMT = {"u8": "B", "i8": "b", "u16": "H", "i16": "h", "u32": "I", "i32": "i
              "f32": "f", "bool": "?", "u64": "Q", "i64": "q", "f64": "d"}
 
 
+_MERGED = {"attn_qkv_gate": ("attn_qkv", "attn_gate"), "ssm_beta_alpha": ("ssm_beta", "ssm_alpha"),
+           "hc_attn_down_inject": ("hc_attn_down", "hc_attn_inject"),
+           "hc_ffn_down_inject": ("hc_ffn_down", "hc_ffn_inject")}
+_MERGED_NAME = re.compile(r"^blk\.(\d+)\.(%s)\.weight$" % "|".join(_MERGED))
+
+
+def _split_merged(g: "GGUFFile") -> None:
+    """llama.cpp's merged qwen4exp matrices (Unsloth's Qwen4-35B-A3B files) shown as the tensors this engine's layout
+    names, as the engine reads them (strata::GgufFile::split_merged): a part is a run of whole rows of the stored
+    tensor, the same bytes in the same file at an offset.  Trunk layers only: an in-file MTP block stays as stored."""
+    if not any(_MERGED_NAME.match(t.name) for t in g.tensors):
+        return
+    meta = g.metadata
+    if "general.architecture" not in meta:                 # a later shard of a split model: the keys are in shard 1
+        m = re.search(r"-(\d{5})-of-(\d{5})\.gguf$", g.path.name)
+        if not m or int(m.group(1)) == 1:
+            return
+        meta = GGUFFile(g.path.with_name(g.path.name[:m.start()] + "-00001-of-%s.gguf" % m.group(2))).metadata
+    if meta.get("general.architecture") != "qwen4exp":
+        return
+    p = "qwen4exp."
+    try:
+        trunk = int(meta[p + "block_count"]) - int(meta.get(p + "nextn_predict_layers", 0))
+        state, group, inner = (int(meta[p + k]) for k in ("ssm.state_size", "ssm.group_count", "ssm.inner_size"))
+        hc, rank = int(meta[p + "hyper_connection.count"]), int(meta[p + "hyper_connection.low_rank"])
+        rows = {"attn_qkv_gate": (2 * state * group + inner, inner), "ssm_beta_alpha": (inner // state,) * 2,
+                "hc_attn_down_inject": (rank, hc), "hc_ffn_down_inject": (rank, hc)}
+    except (KeyError, ZeroDivisionError):
+        raise ValueError(f"{g.path.name} has merged qwen4exp tensors, but not the keys that say where they divide") from None
+    out = []
+    for t in g.tensors:
+        m = _MERGED_NAME.match(t.name)
+        if not m or int(m.group(1)) >= trunk:
+            out.append(t)
+            continue
+        kind = m.group(2)
+        total = sum(rows[kind])
+        size = t.expected_bytes() if len(t.shape) == 2 and t.shape[1] == total else None
+        if not size or size % total:
+            raise ValueError(f"{g.path.name}: {t.name} does not have the {total} rows its keys give it")
+        at = t.offset
+        for part, n in zip(_MERGED[kind], rows[kind]):
+            out.append(TensorInfo(f"blk.{m.group(1)}.{part}.weight", [t.shape[0], n], t.type_id, t.type_name, at))
+            at += size // total * n
+    if len({t.name for t in out}) != len(out):
+        raise ValueError(f"{g.path.name}: a merged tensor's part is also stored on its own")
+    g.tensors = out
+
+
 class GGUFFile:
     def __init__(self, path: pathlib.Path):
         self.path = pathlib.Path(path)
@@ -108,6 +158,9 @@ class GGUFFile:
             except ValueError as e:
                 raise ValueError(f"{self.path.name}: {e}") from None
         self.data_start = self._data_start
+        # the tensors the file declares (split.tensors.count counts these), before merged matrices are shown as parts
+        self.stored_tensor_count = len(self.tensors)
+        _split_merged(self)
 
     # ------------------------------------------------------------------ internals
     def _read(self, fh, n: int) -> bytes:
