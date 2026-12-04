@@ -71,6 +71,7 @@ class ChatTemplate:
         self._is_qwen4 = _qwen4_dialect.is_qwen4_template(self.source)           # Qwen4-35B-A3B (serve/qwen4_dialect.py): `Reasoning effort is set to X.`, levels off / low / high / xhigh
         self.template = env.from_string(self.source)
         self.caps = self._detect_caps()
+        self.keeps_late_system = self._detect_late_system()
 
     def render(self, messages: list[dict], tools: list[dict] | None = None, add_generation_prompt: bool = True,
                **kwargs) -> str:
@@ -92,6 +93,42 @@ class ChatTemplate:
             kwargs = ling32_dialect.template_kwargs(kwargs)
         return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                     **kwargs)
+
+    def _detect_late_system(self) -> bool:
+        """Does this template write a system message that comes later in the conversation as a system turn, where it
+        is?  Only then does Chat Completions keep the role (openai_to_messages); otherwise _late_system_to_user.  A
+        template that raises, drops the text, moves it, merges it into another turn or writes it as another role does
+        not."""
+        first, asked, answer, later, again = (f"strata_late_{n}" for n in ("first", "asked", "answer", "later", "again"))
+        head = [{"role": "system", "content": first}, {"role": "user", "content": asked},
+                {"role": "assistant", "content": answer}]
+        tail = [{"role": "user", "content": again}]
+        try:
+            kept, as_user, without = (self.render(head + middle + tail) for middle in
+                                      ([{"role": "system", "content": later}], [{"role": "user", "content": later}], []))
+        except Exception as exc:                # noqa: BLE001 - a probe never stops the server (_detect_caps)
+            LOGGER.debug("chat template late system probe failed: %s", exc, exc_info=True)
+            return False
+        marks = (first, asked, answer, later, again)
+        if any(kept.count(m) != 1 for m in marks) or sorted(marks, key=kept.index) != list(marks) \
+                or any(m not in as_user for m in (answer, later)) or answer not in without:
+            return False
+        end = kept.index(answer) + len(answer)
+        if kept[:end] != without[:without.index(answer) + len(answer)]:      # the prompt's start must not change
+            return False
+        # What opens the later turn (with what closes the reply before it), as a system and as a user message
+        opened = kept[end:kept.index(later)].lower()
+        user = as_user[as_user.index(answer) + len(answer):as_user.index(later)].lower()
+        if "system" not in opened or "system" in user:
+            return False
+        lead = kept[:kept.index(first)].lower()
+
+        def shared_end(a, b):
+            return len(os.path.commonprefix([a[::-1], b[::-1]]))
+
+        # A system turn: a user turn's header with the role renamed, or one that ends more like the leading system
+        # turn's header than a user turn's does (a template may write its own text before the first system message)
+        return opened == user.replace("user", "system") or shared_end(lead, opened) > shared_end(lead, user)
 
     def _detect_caps(self) -> dict[str, bool]:
         """llama.cpp's capability names, checked at load time against this template and Strata's tool-call format.
@@ -552,10 +589,11 @@ def _env_to_user(messages: list[dict]) -> list[dict]:
 
 
 def _late_system_to_user(messages: list[dict]) -> list[dict]:
-    """The chat template takes a system message only at the start ("System message must be at the beginning").
+    """Some chat templates take a system message only at the start ("System message must be at the beginning").
     Clients also send them mid-conversation - Claude Code's hook context as {"role": "system"} after the first user
     turn, some OpenAI clients a late "developer" message (issue #56) - so those become user messages, in place:
-    merging them into the first one would change the prompt's start and cost the conversation cache every turn."""
+    merging them into the first one would change the prompt's start and cost the conversation cache every turn.
+    Chat Completions skips this for a template that writes them as system turns (ChatTemplate.keeps_late_system)."""
     return [dict(m, role="user") if m.get("role") == "system" and i > 0 else m for i, m in enumerate(messages)]
 
 
@@ -739,8 +777,9 @@ def _order_chat_tool_results(messages: list[dict]) -> None:
             call.pop("_call_id", None)
 
 
-def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
-    """OpenAI Chat Completions -> (template messages, template tools, template kwargs)."""
+def openai_to_messages(req: dict, keep_late_system: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
+    """OpenAI Chat Completions -> (template messages, template tools, template kwargs).  `keep_late_system`: the
+    template takes a later system message as a system turn (ChatTemplate.keeps_late_system), so it keeps its role."""
     messages = []
     for i, m in enumerate(_object_list(req.get("messages"), "messages")):
         role = m.get("role")
@@ -790,7 +829,7 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
             kwargs.update(effort_kwargs(v))
     if (req.get("chat_template_kwargs") or {}).get("enable_thinking") is False:
         kwargs = dict(_OFF_KWARGS)
-    return _env_to_user(_late_system_to_user(messages)), tools, kwargs
+    return _env_to_user(messages if keep_late_system else _late_system_to_user(messages)), tools, kwargs
 
 
 BILLING_HEADER = "x-anthropic-billing-header:"
