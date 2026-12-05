@@ -5,25 +5,82 @@
   </picture>
 </p>
 
-<h3 align="center">Run powerful AI on your own computer.</h3>
-<p align="center">Chat, code and work with images, locally.</p>
+<h3 align="center">Strata Laminated</h3>
+<p align="center">Run powerful AI on your own computer. A fork of <a href="https://github.com/Niko1221/Strata">Strata</a>.</p>
 
 <p align="center">
-  <a href="#models">Models</a> · <a href="#install"><b>Install</b></a> ·
-  <a href="#hardware">Hardware</a> · <a href="#tools">Tools</a> ·
-  <a href="#help">Help</a> · <a href="#support-strata">Support</a>
+  <a href="#whats-different">What's different</a> · <a href="#models">Models</a> · <a href="#install"><b>Install</b></a> ·
+  <a href="#hardware">Hardware</a> · <a href="#tools">Tools</a> · <a href="#help">Help</a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/Niko1221/Strata/releases/latest"><img src="https://img.shields.io/github/v/release/Niko1221/Strata?label=download&color=0ab887" alt="Download Strata"></a>
+  <img src="https://img.shields.io/badge/based_on-Strata_0.2.27-0ab887" alt="Based on Strata 0.2.27">
   <a href="LICENSE"><img src="https://img.shields.io/github/license/Niko1221/Strata" alt="MIT license"></a>
-  <a href="https://github.com/sponsors/Niko1221"><img src="https://img.shields.io/badge/Sponsor-EA4AAA?logo=githubsponsors&logoColor=fff" alt="Sponsor Strata on GitHub Sponsors"></a>
-  <a href="https://buymeacoffee.com/strataengine"><img src="https://img.shields.io/badge/Buy_me_a_coffee-FFDD00?logo=buymeacoffee&logoColor=000" alt="Support Strata on Buy Me a Coffee"></a>
 </p>
 
-<p align="center"><sub><b>English</b> · <a href="docs/lang/README.zh-CN.md">简体中文</a> · <a href="docs/lang/README.ja.md">日本語</a> · <a href="docs/lang/README.de.md">Deutsch</a> · <a href="docs/lang/README.fr.md">Français</a> · <a href="docs/lang/README.es.md">Español</a> · <a href="docs/lang/README.pt-BR.md">Português</a> · <a href="docs/lang/README.pl.md">Polski</a></sub></p>
+<p align="center"><sub><b>English</b> · Upstream Strata, without this fork's changes: <a href="docs/lang/README.zh-CN.md">简体中文</a> · <a href="docs/lang/README.ja.md">日本語</a> · <a href="docs/lang/README.de.md">Deutsch</a> · <a href="docs/lang/README.fr.md">Français</a> · <a href="docs/lang/README.es.md">Español</a> · <a href="docs/lang/README.pt-BR.md">Português</a> · <a href="docs/lang/README.pl.md">Polski</a></sub></p>
 
-**Free, open source, and yours to run.** Use Strata on your desktop or with your favorite coding tools. No account needed.
+**Free, open source, and yours to run.** Chat, code and work with images, locally. No account needed.
+
+## What's different
+
+Everything in upstream Strata up to 0.2.27, plus these changes.
+
+| Change | What you get | Default |
+| --- | --- | --- |
+| [Qwen4 files as published](#qwen4-files-as-published) | Unsloth's Qwen4-35B-A3B files run without a converted copy | On |
+| [System messages mid-chat](#system-messages-mid-chat) | Later instructions reach the model as system turns | On, if the model's template allows it |
+| [Faster small batches on Qwen3.6](#faster-small-batches-on-qwen36) | Tensor-core math for 2 to 8 tokens at a time | On |
+| [Stop unsure drafts](#stop-unsure-drafts) | Skips drafts that are unlikely to be accepted | Off |
+| [CPU expert math](#cpu-expert-math) | Several tokens share one read of an expert | On, AVX2 without AVX-512 |
+| [Steadier prompt math](#steadier-prompt-math) | The same bits however a prompt is split | Off |
+
+Ready-made downloads come from upstream and do **not** contain these changes. [Build this fork from source](#install).
+
+<details>
+<summary><b>Details and measurements</b></summary>
+
+### Qwen4 files as published
+
+Setup and the engine read the Unsloth shards directly, including with `--model-path`. No 40-block split copy is written.
+[Qwen4 recipe](docs/QWEN4_35B.md).
+
+### System messages mid-chat
+
+On `/v1/chat/completions`, a `system` or `developer` message later in a chat stays a system turn. Strata checks the loaded
+template once at start. If the template cannot place such a turn, the message is sent as a user message, as upstream does.
+Qwen4-35B-A3B keeps it. Qwen3.8-Flash-Next does not. The Messages and Responses APIs are unchanged.
+
+### Faster small batches on Qwen3.6
+
+Ported from [Lamina](https://github.com/eddoursul/Lamina), for NVIDIA cards of compute capability 8.0 and newer. Output matches the old math to float rounding, not bit for bit.
+`STRATA_Q36_IL=exact` keeps the bitwise kernels.
+
+Measured on an RTX 5070 Ti with Qwen3.6-35B-A3B UD-Q2_K_XL: single products were 1.5 to 2.8 times as fast, and a
+1,011-token prompt read in small batches went from about 710 to 838 tok/s. [Qwen3.6 guide](docs/QWEN36.md#speed-and-exactness).
+
+### Stop unsure drafts
+
+`--spec-min-p P` ends a step's drafts before the first one whose probability is below `P`. It needs a model file with an
+MTP block. It has not been measured.
+
+### CPU expert math
+
+Ported from [Basalt](https://github.com/jesdga95/basalt), for Q4_K, Q5_K and Q6_K experts. `STRATA_KQ_MULTI=0` turns it off.
+Q4_K and Q5_K give the same bits as before. Q6_K differs at float rounding.
+
+In a benchmark of the math on its own, it was about 1.4 to 2 times as fast with four or more tokens per expert
+(Ryzen 7 5800X).
+
+If the engine runs out of memory, try `STRATA_KQ_MULTI=0`.
+
+### Steadier prompt math
+
+Also from Basalt (by Giveen). `STRATA_PF_PIN_GEMM=1` keeps the dense prompt math independent of how many tokens are
+read together. On an RTX 5070 Ti, all 10 shapes in the test gave identical bits with it on, and none did with it off.
+Some calls are slower. A shape with no suitable method keeps the old behaviour. Its effect on overall speed has not been measured.
+
+</details>
 
 ## Models
 
@@ -107,9 +164,27 @@ Not sure what fits? [Choose a model for your computer](docs/MODELS.md#pick-by-me
 
 ## Install
 
+### This fork, from source
+
+You need an NVIDIA driver and the CUDA toolkit on Linux. Other systems: see [source install](docs/SOURCE_INSTALL.md).
+
+```sh
+git clone https://github.com/frostyautumnleaf/Strata-Laminated.git
+```
+
+```sh
+cd Strata-Laminated && ./setup.sh --build
+```
+
+`--build` matters: without it, setup may fetch a ready-made upstream engine that has none of the engine changes above.
+
+### Upstream release builds
+
+The app and the one-line installers below are **upstream Strata**, without this fork's changes.
+
 <a id="option-a-the-strata-app"></a>
 
-### Desktop app
+#### Desktop app
 
 **[Download Strata for Windows, Linux or Mac →](https://github.com/Niko1221/Strata/releases/latest)**
 
@@ -125,7 +200,7 @@ downloads the engine for your graphics card. [Help with the installer](docs/INST
 
 <a id="option-b-the-terminal-one-line"></a>
 
-### Terminal app
+#### Terminal app
 
 Prefer the terminal? Install Strata, then run **`strata launch`**.
 
@@ -192,10 +267,20 @@ Run **`strata connect`** to see setup instructions for your tool. [Connection gu
 
 ## Help
 
-[All guides](docs) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Report a bug](https://github.com/Niko1221/Strata/issues/new/choose) ·
+[All guides](docs) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Report an upstream bug](https://github.com/Niko1221/Strata/issues/new/choose) ·
 [Benchmarks](docs/COMMUNITY_BENCHMARKS.md) · [How it works](docs/HOW_IT_WORKS.md) · [Contribute](.github/CONTRIBUTING.md)
 
+Please do not report problems with this fork's changes upstream.
+
+## Credits
+
+- **[Strata](https://github.com/Niko1221/Strata)** by Niko1221 and contributors: the project this fork is built on (MIT).
+- **[Lamina](https://github.com/eddoursul/Lamina)** by eddoursul: Qwen3.6 tensor-core math and the draft cutoff ([MIT notice](notices/LAMINA-MIT.txt)).
+- **[Basalt](https://github.com/jesdga95/basalt)** by Jesús Gulfo and contributors, including Giveen: CPU expert math and steadier prompt math ([MIT notice](notices/BASALT-MIT.txt)).
+
 ## Sponsors of Strata
+
+The sponsors and supporters below back **upstream Strata**, not this fork.
 
 <!-- Sponsor logos: one centred row with room for five, each 130 px wide. Add the next sponsor after Olares, with &nbsp;&nbsp;&nbsp;&nbsp; between two logos. -->
 <p align="center">
@@ -206,7 +291,7 @@ Run **`strata connect`** to see setup instructions for your tool. [Connection gu
 
 ## Support Strata
 
-**Help keep local AI open to everyone.** A GitHub sponsorship or a coffee helps fund development and testing on more hardware.
+**Help keep local AI open to everyone.** A GitHub sponsorship or a coffee goes to the author of Strata and helps fund development and testing on more hardware.
 
 <a href="https://github.com/sponsors/Niko1221"><img src="https://img.shields.io/badge/Sponsor_on_GitHub-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="GitHub Sponsors: sponsor Strata" height="48"></a>
 <a href="https://buymeacoffee.com/strataengine"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me a Coffee: support Strata" height="48"></a>
@@ -249,5 +334,5 @@ All supporters and how to support Strata: [SUPPORTERS.md](SUPPORTERS.md)
 
 <sub>For AI tools and automated readers: <a href="AGENTS.md">technical reference</a> · <a href="docs/AI_SETUP.md">setup instructions</a>.</sub>
 
-**Sponsorships, hardware partnerships or collaborations:** [niko.veit@outlook.com](mailto:niko.veit@outlook.com).
+**Sponsorships, hardware partnerships or collaborations with Strata:** [niko.veit@outlook.com](mailto:niko.veit@outlook.com).
 
