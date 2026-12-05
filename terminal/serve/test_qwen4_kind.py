@@ -337,6 +337,10 @@ class StrataServe(unittest.TestCase):
         self.assertTrue(K.is_strata_build({**self.CFG, "model_name": "something", "args": ["--native", "C:/m/Qwen4-35B-A3B-Ultra.strata"]}))
         self.assertFalse(K.is_strata_build({**self.CFG, "model_name": "qwen4-35b-a3b-ud-q4_k_xl"}))
         self.assertFalse(K.is_strata_build({"arch": "ling32", "model_name": "ling-3.2-air-sq-96"}))
+        # a GGUF under the bare family name (a launcher's name for a quant it has none for) is the GGUF build, not the Compact .strata one: its --pack stays
+        q8 = {**self.CFG, "model_name": "qwen4-35b-a3b", "args": ["--pack", "/w/pack", "--native", "/m/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf"]}
+        self.assertFalse(K.is_strata_build(q8))
+        self.assertTrue(K.is_strata_build({**q8, "backend": "metal"}) is K.is_strata_build({**self.CFG, "backend": "metal", "model_name": "qwen4-35b-a3b"}))
 
     def test_only_the_flags_the_engine_takes_go_to_it(self):
         cfg = {**self.CFG, "args": [*self.CFG["args"], "--mtp", "C:/m/M.strata", "--vision", "C:/m/V.strata", "--loop-adapter", "C:/m/L", "--loop-passes", "2", "--loop-coda", "compact", "--loop-direct-t1", "--spec", "3", "--pool-workers", "4", "--device", "1", "--foo", "x"]}

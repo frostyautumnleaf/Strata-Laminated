@@ -2929,9 +2929,9 @@ int main(int argc, char **argv) try {
         strata::kernels::cpu::cpu_require_expert_support();   // neither: stop here, at second zero
         // #2347: a --pack folder without native_experts.txt is read as the canonical Q2_0 pack.  On a CPU without AVX-512
         // setup builds a native pack, so say which pack was found, and where the file is when it sits one level down.
-        if (!strata::kernels::cpu::cpu_avx512_ok()) {
-            std::error_code ec;
-            const std::filesystem::path pk(o.pack);
+        std::error_code ec;
+        const std::filesystem::path pk(o.pack);
+        if (!strata::kernels::cpu::cpu_avx512_ok() && std::filesystem::exists(pk / "index.txt", ec)) {
             std::fprintf(stderr, "strata generate: %s has no native_experts.txt, so it is read as the canonical Q2_0 "
                                  "pack: its CPU experts run on AVX2 (no AVX-512 here).\n", o.pack.c_str());
             if (std::filesystem::exists(pk / "pack" / "native_experts.txt", ec))

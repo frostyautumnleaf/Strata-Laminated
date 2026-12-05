@@ -787,6 +787,18 @@ def build_of_model_name(model_name: str | None) -> str | None:
     return None
 
 
+def build_of_config(cfg: dict | None) -> str | None:
+    """The build a run config starts.  The model file wins over a name that says otherwise: `--native <file>.gguf` is the GGUF build's start, so a name that reads as a .strata build (the bare family
+    id, which a launcher may give a quant it has no name for, e.g. UD-Q8_K_XL) is the GGUF build.  Not on a Mac, where a .strata tier is a converted GGUF."""
+    cfg = cfg or {}
+    build = build_of_model_name(cfg.get("model_name"))
+    args = [str(a) for a in cfg.get("args") or []]
+    flag = ENGINE_FILE_FLAGS["model"]
+    if build in BUILDS and str(cfg.get("backend") or "").lower() != "metal" and flag in args[:-1] and args[args.index(flag) + 1].lower().endswith(".gguf"):
+        return GGUF_BUILD
+    return build
+
+
 def build_of_file(path) -> str | None:
     """"Qwen4-35B-A3B-Balanced.strata" -> "Balanced", None for anything else."""
     name = str(path or "").replace("\\", "/").rsplit("/", 1)[-1]
