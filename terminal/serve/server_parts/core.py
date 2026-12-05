@@ -428,6 +428,23 @@ def request_timings(prompt_tokens: int, generated: int, last: dict) -> dict | No
                if last.get("drafts_offered") is not None else {})}
 
 
+def timings_lines(t: dict) -> list[str]:
+    """llama.cpp's print_timing lines of one request's `timings` (request_timings), for the server's log."""
+    num = lambda key: t.get(key) or 0
+    reused = f", {int(num('cache_n'))} tokens reused" if num("cache_n") else ""
+    line = "{} = {:10.2f} ms / {:6d} tokens ({:8.2f} ms per token, {:8.2f} tokens per second)"
+    lines = [line.format("prompt eval time", num("prompt_ms"), int(num("prompt_n")), num("prompt_per_token_ms"),
+                         num("prompt_per_second")) + reused,
+             line.format("       eval time", num("predicted_ms"), int(num("predicted_n")), num("predicted_per_token_ms"),
+                         num("predicted_per_second")),
+             "      total time = {:10.2f} ms / {:6d} tokens".format(num("prompt_ms") + num("predicted_ms"),
+                                                                  int(num("prompt_n") + num("predicted_n")))]
+    if num("draft_n"):
+        lines.append(f"draft acceptance = {num('draft_n_accepted') / num('draft_n'):.5f} "
+                     f"({int(num('draft_n_accepted'))} accepted / {int(num('draft_n'))} generated)")
+    return lines
+
+
 def request_stats(segments: list[dict]) -> dict:
     """Keep input/cache accounting at the original API boundary and total native work across continuations."""
     if not segments:

@@ -149,6 +149,7 @@ from serve.server_parts.core import (  # noqa: F401  (moved unchanged, file spli
     prompt_tokens_seen,
     request_stats,
     request_timings,
+    timings_lines,
     slot_filename_problem,
     slot_save_dir,
     stop_strings,
@@ -7095,6 +7096,8 @@ class Service:
                             rate_txt = f"{rate:.1f} tok/s" if rate is not None else "no speed"
                             print(f"[strata] done: {n} tokens in {el:.0f} s ({rate_txt}) "
                                   f"({finish}, cancel={cancel.is_set()}){hit_msg}", flush=True)
+                            for timing in timings_lines(timings) if timings else ():
+                                print(f"[strata] {timing}", flush=True)
                             if finish == "length" and parser.state in ("reasoning", "rcall"):   # #530
                                 print("[strata] the reply reached max tokens while still thinking, so it has no "
                                       "answer: a thinking budget (reasoning_budget_tokens, in the request or in "
@@ -7364,6 +7367,45 @@ def prompt_progress(svc: Service):
             "time_ms": int(getattr(engine, "progress_ms", 0) or 0)}
 
 
+def live_timings(svc: Service) -> dict | None:
+    """llama.cpp's `timings` of the request that runs now, as they stand: with "timings_per_token" every streamed chunk
+    carries them, so a client shows the speeds while it waits.  `prompt_n` counts what has been read so far; the finish
+    chunk has the engine's own numbers (request_timings).  None with --batch (the status is one global request's) and
+    when nothing runs."""
+    engine = svc.engine
+    if getattr(engine, "batch", 0):
+        return None
+    with svc.status_lock:
+        s = dict(svc.status)
+    started, first = s.get("started"), s.get("first_token")
+    if not s.get("busy") or started is None:
+        return None
+    now = time.time()
+    total = int(s.get("prompt_tokens") or 0)
+    read, of = getattr(engine, "progress", None) or (0, 0)
+    pp_ms = float(getattr(engine, "progress_ms", 0) or 0)
+    cache_n = min(int(getattr(engine, "reused", 0) or 0), total)
+    if first is None:
+        prompt_n = max(0, min(int(read), total) - cache_n)
+        prompt_ms = pp_ms or (now - started) * 1000
+        gen_n, gen_ms = 0, 0.0
+    else:
+        prompt_n = total - cache_n
+        prompt_ms = pp_ms if pp_ms and of and read >= of else (first - started) * 1000
+        gen_n, gen_ms = int(s.get("generated") or 0), (now - first) * 1000
+
+    def rates(n, ms, least_ms=0.0):          # a span too short to time says nothing
+        ok = n > 0 and ms > least_ms
+        return (round(ms / n, 3) if ok else None), (round(n * 1000 / ms, 1) if ok else None)
+
+    prompt_per_token, prompt_per_second = rates(prompt_n, prompt_ms)
+    per_token, per_second = rates(gen_n, gen_ms, RATE_MIN_SPAN_S * 1000)
+    return {"cache_n": cache_n, "prompt_n": prompt_n, "prompt_ms": round(prompt_ms, 1),
+            "prompt_per_token_ms": prompt_per_token, "prompt_per_second": prompt_per_second,
+            "predicted_n": gen_n, "predicted_ms": round(gen_ms, 1),
+            "predicted_per_token_ms": per_token, "predicted_per_second": per_second}
+
+
 def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, run=None, force=None):
     """`run`: the events to send instead of Service.run's (run_with_mcp); its ("mcp", {...}) items become chunks with
     an empty delta and a `strata_mcp` field, which only the web app reads.  `force`: see Service.run."""
@@ -7372,10 +7414,18 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
     # llama.cpp's flag, and its default: a client that wants prompt progress asks for it, and nothing changes for one
     # that does not.  Strata already sends a keep-alive comment on every PP line, so this only fills that line in.
     want_progress = bool(req.get("return_progress"))
+    # ... and "timings_per_token": the speeds so far in every chunk of text and of progress
+    want_timings = bool(req.get("timings_per_token"))
 
     def chunk(delta, finish=None):
         return {"id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
                 "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+
+    def live(c):
+        t = live_timings(svc) if want_timings else None
+        if t is not None:
+            c["timings"] = t
+        return c
 
     # #2391: the role-only chunk goes out right before the first data chunk, not before the prompt is read: a client
     # that times the first data chunk (llama-benchy's TTFR / est_ppt) would otherwise see a prefill of ~0 ms.  vLLM
@@ -7401,6 +7451,10 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
     finished = set()                               # ... and the ones whose final tool_call came (#211)
     answered_done = False                          # the run's own end (its "done" event) arrived
     born = getattr(svc.engine, "gen", None)        # the engine process this request is on (read again with every event: a start inside the run is its own)
+    if want_progress and req.get("stream"):
+        # llama.cpp's first progress chunk: how long the prompt is, at once
+        yield from first()
+        yield {**chunk({}), "prompt_progress": {"total": len(ids), "cache": 0, "processed": 0, "time_ms": 0}}
     for kind, x in run if run is not None else svc.run(ids, thinking, tools, max_new, req, cancel, force=force, declared_only=True):
         born = getattr(svc.engine, "gen", born)
         if kind == "ping":
@@ -7409,7 +7463,7 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
             pp = prompt_progress(svc) if want_progress else None
             if pp is not None:
                 yield from first()
-            yield None if pp is None else {**chunk({}), "prompt_progress": pp}
+            yield None if pp is None else live({**chunk({}), "prompt_progress": pp})
         elif kind == "mcp":
             yield from first()
             c = chunk({})
@@ -7419,26 +7473,26 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
             ev: Event = x
             if ev.kind == "reasoning" and ev.text:
                 yield from first()
-                yield with_lp(chunk({"reasoning_content": ev.text}), "reasoning_content")
+                yield live(with_lp(chunk({"reasoning_content": ev.text}), "reasoning_content"))
             elif ev.kind == "content" and ev.text:
                 yield from first()
-                yield with_lp(chunk({"content": ev.text}), "content")
+                yield live(with_lp(chunk({"content": ev.text}), "content"))
             elif ev.kind == "tool_start":
                 streamed[ev.call.id] = calls
                 calls += 1
                 yield from first()
-                yield chunk({"tool_calls": [{"index": streamed[ev.call.id], "id": ev.call.id, "type": "function",
-                                             "function": {"name": ev.call.name, "arguments": ""}}]})
+                yield live(chunk({"tool_calls": [{"index": streamed[ev.call.id], "id": ev.call.id, "type": "function",
+                                                  "function": {"name": ev.call.name, "arguments": ""}}]}))
             elif ev.kind == "tool_args":
                 yield from first()
-                yield chunk({"tool_calls": [{"index": streamed[ev.call.id], "function": {"arguments": ev.text}}]})
+                yield live(chunk({"tool_calls": [{"index": streamed[ev.call.id], "function": {"arguments": ev.text}}]}))
             elif ev.kind == "tool_call" and ev.call.id in streamed:
                 finished.add(ev.call.id)
             elif ev.kind == "tool_call":
                 yield from first()
-                yield chunk({"tool_calls": [{"index": calls, "id": ev.call.id, "type": "function",
-                                             "function": {"name": ev.call.name,
-                                                          "arguments": json.dumps(ev.call.arguments, ensure_ascii=False)}}]})
+                yield live(chunk({"tool_calls": [{"index": calls, "id": ev.call.id, "type": "function",
+                                                  "function": {"name": ev.call.name,
+                                                               "arguments": json.dumps(ev.call.arguments, ensure_ascii=False)}}]}))
                 calls += 1
         else:
             answered_done = True
@@ -8919,6 +8973,8 @@ def make_handler(svc: Service):
                         head = {k: v for k, v in c.items() if k != "usage"}
                         tail = {"id": c["id"], "object": c["object"], "created": c["created"], "model": c["model"],
                                 "choices": [], "usage": c["usage"]}
+                        if c.get("timings"):
+                            tail["timings"] = c["timings"]          # llama.cpp sends them with the usage
                         for part in (head, tail):
                             self.wfile.write(b"data: " + json.dumps(part, ensure_ascii=False).encode() + b"\n\n")
                     else:

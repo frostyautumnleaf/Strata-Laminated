@@ -3642,11 +3642,12 @@ class PromptProgress(unittest.TestCase):
                                     timeout=30) as r:
             return r.read().decode()
 
-    def test_a_client_that_asks_gets_one_progress_per_chunk(self):
+    def test_a_client_that_asks_gets_progress_at_once_then_one_per_chunk(self):
         steps = [json.loads(line[6:]) for line in self.stream(return_progress=True).splitlines()
                  if line.startswith("data: ") and "prompt_progress" in line]
         self.assertEqual([s["prompt_progress"] for s in steps],
-                         [{"total": self.TOTAL, "cache": 4096, "processed": 8192, "time_ms": 2200},
+                         [{"total": steps[0]["prompt_progress"]["total"], "cache": 0, "processed": 0, "time_ms": 0},
+                          {"total": self.TOTAL, "cache": 4096, "processed": 8192, "time_ms": 2200},
                           {"total": self.TOTAL, "cache": 4096, "processed": 16384, "time_ms": 4400},
                           {"total": self.TOTAL, "cache": 4096, "processed": 24576, "time_ms": 6600}],
                          "llama.cpp's four fields, time_ms elapsed since the read started")

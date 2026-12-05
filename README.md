@@ -30,6 +30,7 @@ Everything in upstream Strata up to 0.2.27, plus these changes.
 | --- | --- | --- |
 | [Qwen4 files as published](#qwen4-files-as-published) | Unsloth's Qwen4-35B-A3B files run without a converted copy | On |
 | [System messages mid-chat](#system-messages-mid-chat) | Later instructions reach the model as system turns | On, if the model's template allows it |
+| [Live speed counters](#live-speed-counters) | Prompt and generation speeds while a reply streams, and in the log | Log: on. Stream: when the app asks |
 | [Faster small batches on Qwen3.6](#faster-small-batches-on-qwen36) | Tensor-core math for 2 to 8 tokens at a time | On |
 | [Stop unsure drafts](#stop-unsure-drafts) | Skips drafts that are unlikely to be accepted | Off |
 | [CPU expert math](#cpu-expert-math) | Several tokens share one read of an expert | On, AVX2 without AVX-512 |
@@ -51,6 +52,13 @@ Setup and the engine read the Unsloth shards directly, including with `--model-p
 On `/v1/chat/completions`, a `system` or `developer` message later in a chat stays a system turn. Strata checks the loaded
 template once at start. If the template cannot place such a turn, the message is sent as a user message, as upstream does.
 Qwen4-35B-A3B keeps it. Qwen3.8-Flash-Next does not. The Messages and Responses APIs are unchanged.
+
+### Live speed counters
+
+Ported from [Autumn Inference](https://github.com/frostyautumnleaf/autumn-inference). On `/v1/chat/completions`, `"timings_per_token": true` puts llama.cpp's `timings` on every streamed
+piece of text and progress, and `"return_progress": true` sends the prompt's length at once. With `include_usage` the last chunk
+carries `timings` too. After each request the log shows llama.cpp's prompt and generation speed lines. With `--batch` slots,
+only the final numbers are sent.
 
 ### Faster small batches on Qwen3.6
 
