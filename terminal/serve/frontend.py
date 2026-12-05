@@ -718,6 +718,31 @@ def tool_arguments(raw, declared=None) -> dict:
     return {"arguments": json.dumps(raw, ensure_ascii=False)}
 
 
+def _template_tools_given(req: dict):
+    """`chat_template_kwargs.tools` of a Chat Completions request, as sent; None when there is none."""
+    ctk = req.get("chat_template_kwargs")
+    return ctk.get("tools") if isinstance(ctk, dict) else None
+
+
+def _openai_tools(value) -> list[dict] | None:
+    """A Chat Completions tool list -> the template's (and the output parser's) form of it; None for no tools."""
+    return [t.get("function", t) if t.get("type") == "function" else t for t in _tool_list(value, "function")] or None
+
+
+def openai_template_tools(req: dict, tools: list[dict] | None) -> list[dict] | None:
+    """The tools to write into the prompt.  `tools` (openai_to_messages': every tool the model may call) unless the
+    request has `chat_template_kwargs.tools`: that list then replaces it for the template only, so a client can make
+    a tool callable without changing the prompt's start (`[]`: a prompt with no tools section).  The key is taken
+    here and is never handed to the template as an option."""
+    given = _template_tools_given(req)
+    if given is None:
+        return tools
+    try:
+        return _openai_tools(given)
+    except ValueError as e:
+        raise ValueError(f"chat_template_kwargs.{e}") from None
+
+
 def require_messages(messages: list) -> None:
     """A chat request with no message at all is a 400 (OpenAI: "empty array. Expected an array with minimum length 1"); the
     template would otherwise render just the assistant turn and the model would answer nothing."""
@@ -781,6 +806,8 @@ def openai_to_messages(req: dict, keep_late_system: bool = False) -> tuple[list[
     """OpenAI Chat Completions -> (template messages, template tools, template kwargs).  `keep_late_system`: the
     template takes a later system message as a system turn (ChatTemplate.keeps_late_system), so it keeps its role."""
     messages = []
+    # a history call's arguments are read by what the prompt lists, so the prompt is the same either way
+    prompt_tools = req.get("tools") if _template_tools_given(req) is None else _template_tools_given(req)
     for i, m in enumerate(_object_list(req.get("messages"), "messages")):
         role = m.get("role")
         if role == "developer":
@@ -801,13 +828,12 @@ def openai_to_messages(req: dict, keep_late_system: bool = False) -> tuple[list[
                 if not isinstance(fn, dict):
                     raise ValueError("tool_calls must be a list of objects (each with a \"function\" object)")
                 calls.append({"function": {"name": fn.get("name"),
-                                           "arguments": tool_arguments(fn.get("arguments"), declared_parameters(req.get("tools"), fn.get("name")))},
+                                           "arguments": tool_arguments(fn.get("arguments"), declared_parameters(prompt_tools, fn.get("name")))},
                               "_call_id": c.get("id")})
             out["tool_calls"] = calls
         messages.append(out)
     _order_chat_tool_results(messages)
-    tools = [t.get("function", t) if t.get("type") == "function" else t
-             for t in _tool_list(req.get("tools"), "function")] or None
+    tools = _openai_tools(req.get("tools"))
     kwargs = {}
     # OpenAI Chat Completions: "reasoning_effort"; Responses style: "reasoning": {"effort": ...}
     reasoning = req.get("reasoning") if isinstance(req.get("reasoning"), dict) else {}
