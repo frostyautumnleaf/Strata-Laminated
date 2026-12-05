@@ -48,6 +48,18 @@ class TemplateRequestError(jinja2.exceptions.TemplateError, ValueError):
     client gets a 400 with the template's message instead of a dropped connection (#365)."""
 
 
+# Qwen3.5 / Qwen3.8 refuse a later system message with this call, in the branch that would write it.
+_LATE_SYSTEM_RAISE = re.compile(r"""raise_exception\(\s*(["'])System message must be at the beginning\.?\1\s*\)""")
+_LATE_SYSTEM_TURN = r"""'<|im_start|>system\n' + content + '<|im_end|>' + '\n'"""
+# Qwen3.6 (Unsloth's template) skips it without a word: its message loop leaves out every system message, the leading
+# ones (already written above the loop) and the later ones alike.  The later ones are written before that test.
+_LATE_SYSTEM_SKIP = re.compile(r"""\{%-?\s*if loop\.index0 >= num_sys and message\.role != (["'])system\1 """
+                               r"""and message\.role != (["'])developer\2\s*-?%\}""")
+_LATE_SYSTEM_BEFORE_SKIP = (r"""{%- if loop.index0 >= num_sys and (message.role == "system" or message.role == "developer") %}"""
+                            r"""{{- '<|im_start|>system\n' + render_content(message.content, false, true)|trim + '<|im_end|>' + '\n' }}"""
+                            r"""{%- endif %}""")
+
+
 class ChatTemplate:
     """The model's chat template, rendered with the same Jinja settings as transformers' apply_chat_template."""
 
@@ -72,6 +84,26 @@ class ChatTemplate:
         self.template = env.from_string(self.source)
         self.caps = self._detect_caps()
         self.keeps_late_system = self._detect_late_system()
+        if not self.keeps_late_system:
+            self._allow_late_system(env)
+
+    def _allow_late_system(self, env) -> None:
+        """A template that refuses a later system message (Qwen3.5, Qwen3.8) gets that one refusal replaced by the system
+        turn; one that skips it (Qwen3.6) gets the turn written ahead of the skip.  Either way the turn is where the
+        message is and nothing else it renders changes.  Kept only if the result passes the same probe as a template
+        that writes such turns itself."""
+        patched, refused = _LATE_SYSTEM_RAISE.subn(lambda _: _LATE_SYSTEM_TURN, self.source)
+        patched, skipped = _LATE_SYSTEM_SKIP.subn(lambda m: _LATE_SYSTEM_BEFORE_SKIP + m.group(0), patched)
+        if not refused and not skipped:
+            return
+        original = self.template
+        try:
+            self.template = env.from_string(patched)
+        except jinja2.exceptions.TemplateError:
+            return
+        self.keeps_late_system = self._detect_late_system()
+        if not self.keeps_late_system:
+            self.template = original
 
     def render(self, messages: list[dict], tools: list[dict] | None = None, add_generation_prompt: bool = True,
                **kwargs) -> str:
@@ -589,11 +621,12 @@ def _env_to_user(messages: list[dict]) -> list[dict]:
 
 
 def _late_system_to_user(messages: list[dict]) -> list[dict]:
-    """Some chat templates take a system message only at the start ("System message must be at the beginning").
+    """Some chat templates take a system message only at the start.
     Clients also send them mid-conversation - Claude Code's hook context as {"role": "system"} after the first user
     turn, some OpenAI clients a late "developer" message (issue #56) - so those become user messages, in place:
     merging them into the first one would change the prompt's start and cost the conversation cache every turn.
-    Chat Completions skips this for a template that writes them as system turns (ChatTemplate.keeps_late_system)."""
+    Chat Completions skips this for a template that writes them as system turns (ChatTemplate.keeps_late_system),
+    Qwen3.5's, Qwen3.6's and Qwen3.8's included (ChatTemplate._allow_late_system)."""
     return [dict(m, role="user") if m.get("role") == "system" and i > 0 else m for i, m in enumerate(messages)]
 
 

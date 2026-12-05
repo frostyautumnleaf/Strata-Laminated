@@ -51,8 +51,11 @@ Setup and the engine read the Unsloth shards directly, including with `--model-p
 ### System messages mid-chat
 
 On `/v1/chat/completions`, a `system` or `developer` message later in a chat stays a system turn. Strata checks the loaded
-template once at start. If the template cannot place such a turn, the message is sent as a user message, as upstream does.
-Qwen4-35B-A3B keeps it. Qwen3.8-Flash-Next does not. The Messages and Responses APIs are unchanged.
+template once at start. Qwen4-35B-A3B writes such a turn itself. Qwen3.5 and Qwen3.8 templates refuse one ("System message
+must be at the beginning"), so Strata replaces just that refusal with the system turn. Qwen3.6's template leaves one out
+without a word, so Strata writes it where it is. Nothing else renders differently.
+A template that cannot place such a turn gets it as a user message, as upstream does. The Messages and Responses APIs are
+unchanged.
 
 ### Tools switched on mid-chat
 

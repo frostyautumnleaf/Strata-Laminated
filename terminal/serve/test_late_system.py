@@ -56,7 +56,7 @@ FILES = {
     "hy4 flash": (SERVE / "fixtures" / "hy4_flash" / "chat_template.jinja", True),
     "inkling": (DATA / "inkling" / "chat_template.jinja", True),
     "ling32": (DATA / "ling32" / "chat_template.jinja", True),
-    "qwen3.8": (SERVE / "chat_template.jinja", False),
+    "qwen3.8": (SERVE / "chat_template.jinja", True),     # refuses it by itself: the refusal is replaced (below)
 }
 
 
@@ -119,6 +119,76 @@ class Prompt(unittest.TestCase):
                 ids = tok.encode(before, parse_special=True)
                 self.assertEqual(tok.encode(after, parse_special=True)[:len(ids)], ids)
 
+
+def original(t):
+    """The template as its file has it, the refusal included."""
+    return t.template.environment.from_string(t.source)
+
+
+class Refused(unittest.TestCase):
+    """Qwen3.5 and Qwen3.8 raise on a later system message: the turn is written where the message is instead."""
+
+    TOOLS = [{"name": "ls", "description": "list", "parameters": {"type": "object", "properties": {}}}]
+    HISTORY = [{"role": "system", "content": "be brief"}, {"role": "user", "content": "one"},
+               {"role": "assistant", "content": "", "reasoning_content": "hm",
+                "tool_calls": [{"function": {"name": "ls", "arguments": {}}}]},
+               {"role": "tool", "content": "a.txt"}, {"role": "tool", "content": "b.txt"},
+               {"role": "assistant", "content": "two"}, {"role": "user", "content": "three"}]
+    NOTE = "<|im_start|>system\nformat note<|im_end|>\n"
+
+    def both(self):
+        # the shipped Qwen3.8 template, and Qwen3.5's spelling of the refusal
+        qwen35 = ("{% for message in messages %}{% set content = message.content|trim %}"
+                  "{% if message.role == 'system' %}{% if not loop.first %}"
+                  "{{- raise_exception('System message must be at the beginning.') }}{% else %}"
+                  "{{- '<|im_start|>system\\n' + content + '<|im_end|>\\n' }}{% endif %}{% else %}"
+                  "{{- '<|im_start|>' + message.role + '\\n' + content + '<|im_end|>\\n' }}{% endif %}{% endfor %}" + GEN)
+        return {"qwen3.8": ChatTemplate(SERVE / "chat_template.jinja"), "qwen3.5": template(qwen35)}
+
+    def test_nothing_else_renders_differently(self):
+        for name, t in self.both().items():
+            for tools in (None, self.TOOLS):
+                for end in range(2, len(self.HISTORY) + 1):
+                    with self.subTest(name=name, tools=bool(tools), end=end):
+                        kw = {"messages": self.HISTORY[:end], "tools": tools, "add_generation_prompt": True}
+                        self.assertEqual(t.template.render(**kw), original(t).render(**kw))
+
+    def test_the_turn_is_written_where_the_message_is(self):
+        for name, t in self.both().items():
+            self.assertTrue(t.keeps_late_system, name)
+            for at in range(2, len(self.HISTORY) + 1):
+                with self.subTest(name=name, at=at):
+                    messages = self.HISTORY[:at] + [{"role": "system", "content": " format note\n"}] + self.HISTORY[at:]
+                    got, without = t.render(messages, tools=self.TOOLS), t.render(self.HISTORY, tools=self.TOOLS)
+                    self.assertEqual(got.count(self.NOTE), 1)
+                    self.assertTrue(got.split(self.NOTE)[0].endswith("<|im_end|>\n"))
+                    # two tool results with the note between them are two user turns; elsewhere only the note is new
+                    if not (0 < at < len(self.HISTORY) and self.HISTORY[at - 1]["role"] == self.HISTORY[at]["role"] == "tool"):
+                        self.assertEqual(got.replace(self.NOTE, ""), without)
+
+class Skipped(unittest.TestCase):
+    """Qwen3.6's template leaves a later system message out without a word: the turn is written where the message is."""
+
+    # the parts of its shape that matter: leading system messages written above the loop, none inside it
+    SOURCE = ("{%- macro render_content(content, count, is_system_content=false) %}{{- content }}{%- endmacro %}"
+              "{%- set num_sys = 0 %}{%- if messages[0].role == 'system' %}{%- set num_sys = 1 %}"
+              "{{- '<|im_start|>system\\n' + messages[0].content + '<|im_end|>\\n' }}{%- endif %}"
+              "{%- for message in messages %}"
+              '{%- if loop.index0 >= num_sys and message.role != "system" and message.role != "developer" %}'
+              "{{- '<|im_start|>' + message.role + '\\n' + message.content + '<|im_end|>\\n' }}"
+              "{%- endif %}{%- endfor %}" + GEN)
+
+    def test_the_turn_is_written_and_nothing_else_changes(self):
+        t = template(self.SOURCE)
+        self.assertTrue(t.keeps_late_system)
+        history = [m for m in conversation() if m["content"] != "format note"]
+        plain = t.render(history)
+        self.assertEqual(plain, original(t).render(messages=history, tools=None, add_generation_prompt=True))
+        for at in range(1, len(history) + 1):
+            with self.subTest(at=at):
+                got = t.render(history[:at] + [{"role": "system", "content": " format note\n"}] + history[at:])
+                note = "<|im_start|>system\nformat note<|im_end|>\n"
+                self.assertEqual((got.count(note), got.replace(note, "")), (1, plain))
 
 class Routes(unittest.TestCase):
     def test_messages_and_responses_still_make_it_a_user_message(self):
