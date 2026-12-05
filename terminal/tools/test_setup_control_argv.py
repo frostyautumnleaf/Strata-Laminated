@@ -88,7 +88,7 @@ class ThePreparationStepsRunInAppMode(unittest.TestCase):
             seen = []
             with mock.patch.object(setup, "CONTROL", True), mock.patch.object(setup, "say"), mock.patch.object(setup.subprocess, "run", side_effect=lambda argv, **kw: (seen.append([str(a) for a in argv]), mock.Mock(returncode=0, stdout=""))[1]):
                 setup.qwen4_gguf_prepare(folder, shard1, Path(d) / "pack", qwen4_family.GGUF_BUILD)
-            self.assertEqual([Path(a[1]).name for a in seen], ["qwen4_split_gguf.py", "iq_pack.py"])
+            self.assertEqual([Path(a[1]).name for a in seen], ["iq_pack.py"])          # the published files are used as they are: no split step
 
 
 if __name__ == "__main__":
