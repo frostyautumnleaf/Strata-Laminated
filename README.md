@@ -34,6 +34,7 @@ Everything in upstream Strata up to 0.2.27, plus these changes.
 | [Stop unsure drafts](#stop-unsure-drafts) | Skips drafts that are unlikely to be accepted | Off |
 | [CPU expert math](#cpu-expert-math) | Several tokens share one read of an expert | On, AVX2 without AVX-512 |
 | [Steadier prompt math](#steadier-prompt-math) | The same bits however a prompt is split | Off |
+| [Q2_0 packs without AVX-512](#q2_0-packs-without-avx-512) | The Q2_0 pack starts on an AVX2 processor instead of stopping | On |
 
 Ready-made downloads come from upstream and do **not** contain these changes. [Build this fork from source](#install).
 
@@ -79,6 +80,12 @@ If the engine runs out of memory, try `STRATA_KQ_MULTI=0`.
 Also from Basalt (by Giveen). `STRATA_PF_PIN_GEMM=1` keeps the dense prompt math independent of how many tokens are
 read together. On an RTX 5070 Ti, all 10 shapes in the test gave identical bits with it on, and none did with it off.
 Some calls are slower. A shape with no suitable method keeps the old behaviour. Its effect on overall speed has not been measured.
+
+### Q2_0 packs without AVX-512
+
+Upstream's Q2_0 pack (a pack folder without `native_experts.txt`) stops with "this CPU cannot run the expert kernel" on a
+processor without AVX-512, such as an Intel Xeon E5 v4. Here its experts run on AVX2. In a benchmark of the math on its own,
+on a Ryzen 7 5800X, it was as fast as Strata's AVX2 math for the other Q2_0 layout. A whole model has not been run this way.
 
 </details>
 

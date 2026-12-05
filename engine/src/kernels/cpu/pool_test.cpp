@@ -15,6 +15,7 @@
 //      nothing and `n > workers` is the real case (10 experts, 5 workers).
 #include "strata/kernels/cpu/pool.hpp"
 #include "strata/kernels/cpu/expert.hpp"
+#include "strata/kernels/cpu/expert_layout.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -64,7 +65,7 @@ int main(int argc, char** argv) {
     }
 
     const cpu::CpuFeatures feat = cpu::cpu_features();
-    if (!feat.usable()) {
+    if (!feat.usable() && !cpu::cpu_avx2_ok()) {
         std::printf("  CPU lacks %s - the VNNI path cannot run here; pool test SKIPPED, not passed.\n",
                     feat.reason());
         std::printf("\npool: 0 failures, 1 SKIPPED\n");

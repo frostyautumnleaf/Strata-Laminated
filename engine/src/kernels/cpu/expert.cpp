@@ -5,6 +5,7 @@
 // include/strata/kernels/cpu/expert.hpp.  Read that header first; it says why each piece is shaped this way.
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
+#include "expert_isa.hpp"             // the AVX-512 forms this file defines; the public names are in expert_dispatch.cpp
 #include "expert_oracle_parts.hpp"   // quantize_oracle_q8_0, chunk_dot_oracle, row_dot_oracle (the oracle path's helpers)
 
 #include <immintrin.h>
@@ -266,7 +267,7 @@ void expert_multi(const uint8_t* blob, const ActQ* const* a1, float* const* out,
     }
     const ActQ* a2[NT];
     for (int t = 0; t < NT; ++t) {
-        act_quant_q8_1(ws.ff[t], FF, ws.a2[t]);
+        act_quant_q8_1_512(ws.ff[t], FF, ws.a2[t]);
         a2[t] = &ws.a2[t];
     }
     float o[NT];
@@ -298,7 +299,7 @@ bool q2_rows_512_ok() {
 
 // CpuFeatures::reason, cpu_features, cpu_require_expert_support and the oracle flag live in expert_layout.cpp: this
 // file is compiled for AVX-512, and the code that finds out whether the CPU has AVX-512 must not be in it (#795).
-void act_quant_q8_1(const float* x, int n, ActQ& a) {
+void act_quant_q8_1_512(const float* x, int n, ActQ& a) {
     if (expert_oracle_q8_0_enabled()) {
         quantize_oracle_q8_0(x, n, a);
         return;
@@ -365,12 +366,12 @@ void act_quant_q8_1(const float* x, int n, ActQ& a) {
     }
 }
 
-void s2_expert_vnni(const uint8_t* blob, const float* x, float* out, ExpertScratch& ws) {
-    act_quant_q8_1(x, H, ws.a1);
-    s2_expert_vnni_q(blob, ws.a1, out, ws);
+void s2_expert_vnni_512(const uint8_t* blob, const float* x, float* out, ExpertScratch& ws) {
+    act_quant_q8_1_512(x, H, ws.a1);
+    s2_expert_vnni_q_512(blob, ws.a1, out, ws);
 }
 
-void s2_expert_vnni_q(const uint8_t* blob, const ActQ& a1, float* out, ExpertScratch& ws) {
+void s2_expert_vnni_q_512(const uint8_t* blob, const ActQ& a1, float* out, ExpertScratch& ws) {
     if (expert_oracle_q8_0_enabled()) {
         expert_oracle_q8_0(blob, a1, out, ws);
         return;
@@ -384,14 +385,14 @@ void s2_expert_vnni_q(const uint8_t* blob, const ActQ& a1, float* out, ExpertScr
         // expert, and the one that is wrong the other way round in a way that still produces a number.
         ws.ff[r] = (g / (1.f + std::exp(-g))) * u;
     }
-    act_quant_q8_1(ws.ff, FF, ws.a2);
+    act_quant_q8_1_512(ws.ff, FF, ws.a2);
     for (int r = 0; r < H; ++r)
         out[r] = row_dot(blob + O_D_CODES + (size_t) r * ROW_D,
                          blob + O_D_SCALES + (size_t) r * SC_D * 2, ws.a2, SC_D);
 }
 
 
-void s2_expert_gu_rows(const uint8_t* blob, const ActQ& a1, float* ff, int r0, int r1) {
+void s2_expert_gu_rows_512(const uint8_t* blob, const ActQ& a1, float* ff, int r0, int r1) {
     for (int r = r0; r < r1; ++r) {
         const float g = row_dot(blob + O_GU_CODES + (size_t) (2 * r) * ROW_GU,
                                 blob + O_GU_SCALES + (size_t) (2 * r) * SC_GU * 2, a1, SC_GU);
@@ -401,7 +402,7 @@ void s2_expert_gu_rows(const uint8_t* blob, const ActQ& a1, float* ff, int r0, i
     }
 }
 
-void s2_expert_down_rows(const uint8_t* blob, const ActQ& a2, float* out, int r0, int r1) {
+void s2_expert_down_rows_512(const uint8_t* blob, const ActQ& a2, float* out, int r0, int r1) {
     for (int r = r0; r < r1; ++r)
         out[r] = row_dot(blob + O_D_CODES + (size_t) r * ROW_D, blob + O_D_SCALES + (size_t) r * SC_D * 2, a2, SC_D);
 }
@@ -429,7 +430,7 @@ void down_rows_multi(const uint8_t* blob, const ActQ* const* a2, float* const* o
 }
 }  // namespace
 
-void s2_expert_gu_rows_multi(const uint8_t* blob, const ActQ* const* a1, int n_tokens, float* const* ff, int r0,
+void s2_expert_gu_rows_multi_512(const uint8_t* blob, const ActQ* const* a1, int n_tokens, float* const* ff, int r0,
                              int r1) {
     switch (n_tokens) {
         case 1: gu_rows_multi<1>(blob, a1, ff, r0, r1); break;
@@ -443,7 +444,7 @@ void s2_expert_gu_rows_multi(const uint8_t* blob, const ActQ* const* a1, int n_t
     }
 }
 
-void s2_expert_down_rows_multi(const uint8_t* blob, const ActQ* const* a2, int n_tokens, float* const* out, int r0,
+void s2_expert_down_rows_multi_512(const uint8_t* blob, const ActQ* const* a2, int n_tokens, float* const* out, int r0,
                                int r1) {
     switch (n_tokens) {
         case 1: down_rows_multi<1>(blob, a2, out, r0, r1); break;
@@ -518,10 +519,10 @@ void q2_0_gguf_rows_multi(const uint8_t* w, size_t row_bytes, int nblocks, const
     }
 }
 
-void s2_expert_vnni_multi(const uint8_t* blob, const ActQ* const* a1, int n_tokens, float* const* out,
+void s2_expert_vnni_multi_512(const uint8_t* blob, const ActQ* const* a1, int n_tokens, float* const* out,
                           ExpertScratchMulti& ws) {
     if (expert_oracle_q8_0_enabled() || n_tokens < 1 || n_tokens > MAXT) {
-        for (int t = 0; t < n_tokens; ++t) s2_expert_vnni_q(blob, *a1[t], out[t], ws.single);
+        for (int t = 0; t < n_tokens; ++t) s2_expert_vnni_q_512(blob, *a1[t], out[t], ws.single);
         return;
     }
     switch (n_tokens) {
@@ -549,7 +550,7 @@ void s2_expert_scalar(const uint8_t* blob, const float* x_in, float* out, bool q
     const float* x = x_in;
     if (quant_acts) {
         ActQ a1;
-        act_quant_q8_1(x_in, H, a1);
+        act_quant_q8_1_512(x_in, H, a1);
         for (int i = 0; i < H; ++i) xq[i] = a1.scale[i / QKA] * (float) a1.q[i];
         x = xq;
     }
@@ -574,7 +575,7 @@ void s2_expert_scalar(const uint8_t* blob, const float* x_in, float* out, bool q
         // Replace the exact intermediate with the INT8 values the VNNI path actually sees, so the two differ
         // only by FP32 evaluation order.
         ActQ a2;
-        act_quant_q8_1(ff, FF, a2);
+        act_quant_q8_1_512(ff, FF, a2);
         for (int i = 0; i < FF; ++i) ff[i] = a2.scale[i / QKA] * (float) a2.q[i];
     }
     for (int r = 0; r < H; ++r) {

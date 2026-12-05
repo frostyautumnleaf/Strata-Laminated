@@ -446,9 +446,9 @@ def _cpu_flags(cpuinfo: str = "/proc/cpuinfo") -> set[str] | None:
 
 
 def _cpu_pack_issue(cfg: dict, config_path: Path, cpuinfo: str = "/proc/cpuinfo") -> dict | None:
-    """The canonical Q2_0 pack (a --pack folder with index.txt and no native_experts.txt) has an AVX-512 CPU kernel; the engine stops at
-    start on any other CPU with "this CPU cannot run the expert kernel". An i-quant, NVFP4 or Unsloth pack (native_experts.txt) runs on AVX2
-    CPUs. None when it is fine, cannot apply (a pack of another engine, a CPU whose flags cannot be read) or there is no such pack."""
+    """The Q2_0 pack (a --pack folder with index.txt and no native_experts.txt) has AVX-512 and AVX2 CPU kernels; the engine stops at
+    start on a CPU with neither with "this CPU cannot run the expert kernel". An i-quant, NVFP4 or Unsloth pack (native_experts.txt) has
+    its own kernels. None when it is fine, cannot apply (a pack of another engine, a CPU whose flags cannot be read) or there is no such pack."""
     args = cfg.get("args") or []
     if "--pack" not in args or args.index("--pack") + 1 >= len(args):
         return None
@@ -456,12 +456,11 @@ def _cpu_pack_issue(cfg: dict, config_path: Path, cpuinfo: str = "/proc/cpuinfo"
     if not (pack / "index.txt").is_file() or (pack / "native_experts.txt").exists() or (pack / "ds4.txt").exists():
         return None
     flags = _cpu_flags(cpuinfo)
-    if flags is None or AVX512_FULL <= flags:
+    if flags is None or AVX512_FULL <= flags or {"avx2", "fma", "f16c"} <= flags:
         return None
-    return {"code": "CPU_PACK_NEEDS_AVX512", "severity": "warning",
-            "message": f"{pack} is the pack for CPUs with AVX-512 (it has no native_experts.txt), and this CPU has no AVX-512 (Ryzen 3000-5000 and "
-                       "Intel Core 12th-14th generation do not): the engine will stop at start. Run `strata setup` again; on this CPU it builds "
-                       "the pack that runs on AVX2"}
+    return {"code": "CPU_PACK_NEEDS_AVX2", "severity": "warning",
+            "message": f"{pack} is the Q2_0 pack (it has no native_experts.txt), whose CPU kernel needs AVX2 or AVX-512, and this CPU has "
+                       "neither: the engine will stop at start. Run `strata setup` again; it builds the pack for this CPU"}
 
 
 def _monitor_component() -> dict:

@@ -10,6 +10,7 @@
 //   pool_stress [seconds]        (default 20)
 #include "strata/kernels/cpu/pool.hpp"
 #include "strata/kernels/cpu/expert.hpp"
+#include "strata/kernels/cpu/expert_layout.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -25,7 +26,7 @@ namespace cpu = strata::kernels::cpu;
 int main(int argc, char** argv) {
     const double seconds = argc > 1 ? std::atof(argv[1]) : 20.0;
     const cpu::CpuFeatures feat = cpu::cpu_features();
-    if (!feat.usable()) {
+    if (!feat.usable() && !cpu::cpu_avx2_ok()) {
         std::printf("CPU lacks %s: pool_stress SKIPPED\n", feat.reason());
         return 0;
     }

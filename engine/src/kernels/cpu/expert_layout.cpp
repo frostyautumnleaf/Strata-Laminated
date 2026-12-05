@@ -449,14 +449,12 @@ CpuFeatures cpu_features() {
 }
 
 void cpu_require_expert_support() {
+    // the canonical Q2_0 pack: AVX-512 (expert.cpp) or AVX2 + FMA + F16C (expert_avx2.cpp)
     const CpuFeatures f = cpu_features();
-    if (f.usable()) return;
+    if (f.usable() || cpu_avx2_ok()) return;
     std::fprintf(stderr,
-                 "strata: this CPU cannot run the expert kernel: %s.\n"
-                 "        The pack in --pack is the AVX-512 Q2_0 pack (its folder has no native_experts.txt): its CPU kernel needs\n"
-                 "        AVX512-VNNI and AVX512-VBMI (Intel Ice Lake / AMD Zen 4 or newer).\n"
-                 "        An i-quant (IQ3_XXS, IQ3_S, ...), NVFP4 or Unsloth pack has native_experts.txt in its folder and runs on an\n"
-                 "        AVX2 CPU as well: build that pack (setup does it on a CPU without AVX-512) and give its folder as --pack.\n"
+                 "strata: this CPU cannot run the expert kernel: it has neither AVX2 nor AVX-512 (%s).\n"
+                 "        The pack in --pack is the Q2_0 pack (its folder has no native_experts.txt): its CPU kernel needs AVX2.\n"
                  "        The scalar fallback exists for tests only and is far too slow to decode with.\n",
                  f.reason());
     std::exit(1);

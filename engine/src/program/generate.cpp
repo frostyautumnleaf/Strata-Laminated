@@ -5839,27 +5839,20 @@ int main(int argc, char** argv) {
         const char* e = std::getenv("STRATA_PCIE_BALANCE");
         return !pcie_given && native_pack && !multi_gpu && o.batch <= 0 && e != nullptr && std::strcmp(e, "1") == 0;
     };
-    // the canonical Q2_0 pack's CPU kernels are AVX-512 only; a native pack runs on AVX2 CPUs as well
+    // the canonical Q2_0 pack's CPU kernels are AVX-512 (expert.cpp) or, without it, AVX2 (expert_avx2.cpp)
     if (!native_pack) {
-        // #2347: an NVFP4 / i-quant / Unsloth pack IS a native pack and runs on an AVX2 CPU (its rows have AVX2
-        // kernels).  This refusal is the canonical Q2_0 pack's, reached when the --pack folder has no
-        // native_experts.txt - a hand-written config pointing --pack at the wrong folder reads as "this CPU is too
-        // old".  Say so before the refusal, and where the file is when it sits one level down (a pack/ subfolder).
-        if (!strata::kernels::cpu::cpu_features().usable()) {
+        strata::kernels::cpu::cpu_require_expert_support();   // neither: stop here, at second zero
+        // #2347: a --pack folder without native_experts.txt is read as the canonical Q2_0 pack.  On a CPU without AVX-512
+        // setup builds a native pack, so say which pack was found, and where the file is when it sits one level down.
+        if (!strata::kernels::cpu::cpu_avx512_ok()) {
             std::error_code ec;
             const std::filesystem::path pk(o.pack);
             std::fprintf(stderr, "strata generate: %s has no native_experts.txt, so it is read as the canonical Q2_0 "
-                                 "pack, whose CPU kernel needs AVX-512.\n"
-                                 "        An NVFP4, i-quant or Unsloth pack has that file in the folder given as --pack "
-                                 "and runs on an AVX2 CPU as well;\n",
-                         o.pack.c_str());
+                                 "pack: its CPU experts run on AVX2 (no AVX-512 here).\n", o.pack.c_str());
             if (std::filesystem::exists(pk / "pack" / "native_experts.txt", ec))
-                std::fprintf(stderr, "        it is in %s: use that folder as --pack.\n", (pk / "pack").generic_string().c_str());
-            else
-                std::fprintf(stderr, "        if this is one of those packs, the folder is incomplete or the wrong one "
-                                     "(setup writes it; run setup again).\n");
+                std::fprintf(stderr, "        There is a native pack in %s: if that is the one you meant, give it as --pack.\n",
+                             (pk / "pack").generic_string().c_str());
         }
-        strata::kernels::cpu::cpu_require_expert_support();
     } else if (!strata::kernels::cpu::cpu_vnni_ok())
 #if defined(__aarch64__)
         // arm64: every x86 test above is false, so say which expert pool this build links

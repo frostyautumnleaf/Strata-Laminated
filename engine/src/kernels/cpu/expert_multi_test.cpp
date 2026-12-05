@@ -7,8 +7,10 @@
 // The bench measures the speculation model's `extra_use_cost`: the CPU time of each extra token routed to an
 // expert, as a fraction of reading the expert once (tools/spec_economics.py assumes 0.2).
 #include "strata/kernels/cpu/expert.hpp"
+#include "strata/kernels/cpu/expert_layout.hpp"
 
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -43,10 +45,53 @@ void make_blob(uint8_t* b, std::mt19937& rng) {
 double now_ms() {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
+
+// one row against the plain formula in double: sum over weights of (code - 1) * d * (scale * q)
+double row_exact(const uint8_t* codes, const uint8_t* scales, const c::ActQ& a, int nblocks) {
+    double sum = 0;
+    for (int b = 0; b < nblocks; ++b) {
+        uint16_t h;
+        std::memcpy(&h, scales + 2 * b, 2);
+        const double d = std::ldexp(1024.0 + (h & 0x3FF), (int) ((h >> 10) & 31) - 25);   // make_blob: normal, positive
+        for (int j = 0; j < c::QK; ++j) {
+            const int o = b * c::QK + j;
+            sum += (((codes[b * 16 + (j >> 2)] >> (2 * (j & 3))) & 3) - 1) * d * (double) a.scale[o / c::QKA] * a.q[o];
+        }
+    }
+    return sum;
+}
+
+// the build's gate/up and down rows (AVX-512, or AVX2 without it) against the double formula: relative L2 error
+double reference_error(const uint8_t* blob, const c::ActQ& a1) {
+    std::vector<float> ff((size_t) c::FF), out((size_t) c::H);
+    c::s2_expert_gu_rows(blob, a1, ff.data(), 0, c::FF);
+    c::ActQ a2;
+    c::act_quant_q8_1(ff.data(), c::FF, a2);
+    c::s2_expert_down_rows(blob, a2, out.data(), 0, c::H);
+    double err = 0, ref = 0;
+    for (int r = 0; r < c::FF; ++r) {
+        const double g = row_exact(blob + c::O_GU_CODES + (size_t) (2 * r) * c::ROW_GU,
+                                   blob + c::O_GU_SCALES + (size_t) (2 * r) * c::SC_GU * 2, a1, c::SC_GU);
+        const double u = row_exact(blob + c::O_GU_CODES + (size_t) (2 * r + 1) * c::ROW_GU,
+                                   blob + c::O_GU_SCALES + (size_t) (2 * r + 1) * c::SC_GU * 2, a1, c::SC_GU);
+        const double v = g / (1.0 + std::exp(-g)) * u;
+        err += (v - ff[(size_t) r]) * (v - ff[(size_t) r]);
+        ref += v * v;
+    }
+    double worst = std::sqrt(err / ref);
+    err = ref = 0;
+    for (int r = 0; r < c::H; ++r) {
+        const double v = row_exact(blob + c::O_D_CODES + (size_t) r * c::ROW_D,
+                                   blob + c::O_D_SCALES + (size_t) r * c::SC_D * 2, a2, c::SC_D);
+        err += (v - out[(size_t) r]) * (v - out[(size_t) r]);
+        ref += v * v;
+    }
+    return std::fmax(worst, std::sqrt(err / ref));
+}
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (const c::CpuFeatures feat = c::cpu_features(); !feat.usable()) {   // the AVX-512 kernel: nothing to test here
+    if (const c::CpuFeatures feat = c::cpu_features(); !feat.usable() && !c::cpu_avx2_ok()) {   // neither build of the kernel: nothing to test here
         std::printf("expert_multi_test: CPU lacks %s: SKIPPED\n", feat.reason());
         return 77;
     }
@@ -74,6 +119,11 @@ int main(int argc, char** argv) {
         int fail = 0;
         for (int e = 0; e < E; ++e) {
             const uint8_t* blob = &blobs[(size_t) e * c::BLOB];
+            const double rel = reference_error(blob, acts[e % c::MAXT]);
+            if (!(rel < 1e-5)) {
+                std::fprintf(stderr, "FAIL expert %d: %.3e relative error against the double formula\n", e, rel);
+                ++fail;
+            }
             for (int n = 1; n <= c::MAXT; ++n) {
                 c::s2_expert_vnni_multi(blob, a1, n, outs, wsm);
                 for (int t = 0; t < n; ++t) {
