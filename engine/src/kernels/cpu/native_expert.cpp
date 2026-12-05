@@ -9,6 +9,7 @@
 #include "strata/kernels/cpu/iq_avx1.hpp"
 #include "strata/kernels/cpu/kq_avx2.hpp"
 #include "strata/kernels/cpu/kq_avx512.hpp"
+#include "strata/kernels/cpu/kq_multi_avx2.hpp"
 #include "strata/kernels/cpu/nvfp4_avx2.hpp"
 #include "strata/kernels/cpu/nvfp4_avx512.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
@@ -556,6 +557,16 @@ int native_gu_mt_min(int gu_type) {
     return iq3s_one && gu_type == 21 ? 1 : mt_min;
 }
 
+// The multi-token Q4_K / Q5_K / Q6_K rows of kq_multi_avx2.cpp: on by default on an AVX2 CPU without AVX-512 (not
+// measured on AVX-512, which keeps its own rows).  STRATA_KQ_MULTI=0 turns them off, =1 takes them on any AVX2 CPU.
+static bool kq_multi_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_KQ_MULTI");
+        return cpu_avx2_ok() && (v != nullptr && *v != '\0' ? std::atoi(v) != 0 : !cpu_avx512_ok());
+    }();
+    return on;
+}
+
 template <NativeArithmetic Arithmetic>
 void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1) {
@@ -664,6 +675,13 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
     static const bool kq512_gu_ok = kq512 && kq512_ok(12);   // (checked once: the check takes a mutex, and this runs on every pool thread for every row range)
     if (kq512_gu_ok && f.gu_type == 12 && nt >= kq512_min && (Arithmetic == NativeArithmetic::Default || flavour_avx2())) {
         kq512_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
+        return;
+    }
+    // kq_multi_on (kq_multi_avx2.cpp): Q4_K and Q5_K gate/up from two tokens on, the same bits as the
+    // one-token dot (which stays faster for one token)
+    if (kq_multi_on() && (f.gu_type == 12 || f.gu_type == 13) && nt >= 2 && f.tail_off == 0 &&
+        (Arithmetic == NativeArithmetic::Default || flavour_avx2())) {
+        kqm_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
         return;
     }
     // KQ matches the ggml AVX2/FMA dot; other builds keep their own singleton arithmetic.
@@ -810,6 +828,13 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
     static const bool kq512_q51_ok = kq512 && kq512_ok(7), kq512_q80_ok = kq512 && kq512_ok(8);   // (checked once, see native_gu_rows)
     if (((f.d_type == 7 && kq512_q51_ok) || (f.d_type == 8 && kq512_q80_ok)) && nt >= kq512_min && (Arithmetic == NativeArithmetic::Default || flavour_avx2())) {
         kq512_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
+        return;
+    }
+    // kq_multi_on: Q5_K down from two tokens on (the same bits as the one-token dot).  Q6_K down at every count:
+    // its last places differ from that dot, so one token takes it too and a token's rows do not depend on its group.
+    if (kq_multi_on() && ((f.d_type == 13 && nt >= 2) || f.d_type == 14) && f.tail_off == 0 &&
+        (Arithmetic == NativeArithmetic::Default || flavour_avx2())) {
+        kqm_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         return;
     }
     if (cpu_avx2_ok() && kq && nt >= 2 && (f.d_type == 7 || f.d_type == 8) &&

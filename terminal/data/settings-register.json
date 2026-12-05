@@ -32902,6 +32902,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_KQ_MULTI",
+   "backends": [
+    "cpu"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cpu/native_expert.cpp",
+     "line": 564,
+     "backend": "cpu",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "default",
+   "owner": "",
+   "note": "Multi-token Q4_K / Q5_K / Q6_K CPU rows: on by default on AVX2 without AVX-512; 0 turns them off, 1 takes them on any AVX2 CPU.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_KQ_SPLIT",
    "backends": [
     "cuda-hip",
