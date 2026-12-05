@@ -1,4 +1,4 @@
-Parts of engine/src/kernels/cpu/kq_multi_avx2.cpp are ported from Basalt, https://github.com/jesdga95/basalt
+Parts of engine/src/kernels/cpu/kq_multi_avx2.cpp, engine/src/prefill/gemm_pinned.cuh and engine/tests/cuda/prefill_width_test.cpp are ported from Basalt, https://github.com/jesdga95/basalt
 
 MIT License
 

@@ -20,6 +20,7 @@
 #endif
 #if !defined(__HIPCC__) && defined(STRATA_CUBLASLT_MXFP8)
 #include "gemm_mxfp8.cuh"
+#include "gemm_pinned.cuh"
 #endif
 
 #include <algorithm>
@@ -1292,6 +1293,12 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
         }
     }
 #endif
+#if !defined(__HIPCC__) && defined(STRATA_CUBLASLT_MXFP8)
+    if (strata::prefill::pinned::enabled() &&
+        strata::prefill::pinned::product(CUDA_R_16BF, X, W, Y, T, N, K, ldx ? ldx : K, ldy, beta, (cudaStream_t) stream_,
+                                         workspace_, ws_bytes_))
+        return;
+#endif
     // Column-major view: Y^T[N, T] = W[N, K] (stored K x N col-major, transposed) . X^T[K, T].
     ck(cublasGemmEx((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &alpha, W,
                     CUDA_R_16BF, (int) K, X, CUDA_R_16BF, (int) (ldx ? ldx : K), &beta, Y, CUDA_R_32F, (int) ldy,
@@ -1357,6 +1364,11 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
 #endif
 #if defined(__HIPCC__)
     if (rdna2_sgemm(X, W, Y, T, N, K, ldy, beta, false)) return;
+#endif
+#if !defined(__HIPCC__) && defined(STRATA_CUBLASLT_MXFP8)
+    if (strata::prefill::pinned::enabled() &&
+        strata::prefill::pinned::product(CUDA_R_16F, X, W, Y, T, N, K, K, ldy, beta, (cudaStream_t) stream_, workspace_, ws_bytes_))
+        return;
 #endif
 #if !defined(__HIPCC__)
     const auto f16_gemm = [&](cublasGemmAlgo_t algo) {
