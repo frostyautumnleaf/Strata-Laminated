@@ -31,6 +31,7 @@ import re
 import time
 import uuid
 
+from serve import video
 from serve.frontend import Event, _late_system_to_user, _name_tool_results, _parts_of, cut_arguments, declared_parameters, effort_kwargs
 
 ENCRYPTED_PREFIX = "strata.r1:"                   # our own reasoning replay strings; others' are ignored
@@ -85,8 +86,13 @@ def _content(content, param):
                 raise ResponsesError("only images given as image_url (a data: or http(s) URL) are supported; "
                                      "this server keeps no files", f"{param}[{j}]", "unsupported_parameter")
             parts.append({"type": "input_image", "image_url": part["image_url"]})
+        elif kind in ("input_video", "video_url"):
+            if not video.source_of(part):
+                raise ResponsesError("a video must be given as video_url (a data: or http(s) URL)",
+                                     f"{param}[{j}]", "unsupported_parameter")
+            parts.append({"type": "input_video", "video_url": video.source_of(part)})
         else:
-            raise ResponsesError(f"content parts of type {kind!r} are not supported (text and images are)",
+            raise ResponsesError(f"content parts of type {kind!r} are not supported (text, images and videos are)",
                                  f"{param}[{j}].type", "unsupported_parameter")
     return _parts_of(parts)
 

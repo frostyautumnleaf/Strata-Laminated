@@ -328,6 +328,7 @@ from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, THINK_EN
                             tool_choice_of, unmark_think_literals, thinking_enabled)
 from serve.mcp import McpCancelled, hub_from_config, resolve_image_results  # noqa: E402
 from serve import appendlog  # noqa: E402
+from serve import video  # noqa: E402
 from serve.hy4_flash_pictures import Hy4FlashPictures
 from serve import runconfig  # noqa: E402
 from serve import expert_heat  # noqa: E402
@@ -6017,6 +6018,21 @@ class Service:
                     content[n] = {"type": "text", "text": f"[image omitted: {why}]"}
         return fetched
 
+    def _read_videos(self, messages, req, cancel=None) -> int:
+        """A video of the request becomes the pictures of its frames, each with its second written before it (serve/video.py), so
+        everything below reads them as the pictures they are.  Needs a picture reader, and ffmpeg.  The request's own
+        `"strata_video": {"fps": ..., "max_frames": ..., "max_tokens": ...}` sets how much of the clip is taken."""
+        if not any(isinstance(m.get("content"), list) and any(isinstance(i, dict) and i.get("type") == "video"
+                                                               for i in m["content"]) for m in messages):
+            return 0
+        if not self.has_vision():
+            raise ValueError("this server was started without the vision encoder (run setup again and choose "
+                             "'vision'), so it cannot read videos")
+        asked = req.get("strata_video") if isinstance(req, dict) else None
+        if asked is not None and not isinstance(asked, dict):
+            raise ValueError('strata_video must be an object: {"fps": 2, "max_frames": 32, "max_tokens": 8192}')
+        return video.expand(messages, asked, offline=self.offline, cancel=cancel)
+
     def forget_prompt(self, ids):
         if self.prompts is not None:
             self.prompts.forget(ids)
@@ -6048,6 +6064,7 @@ class Service:
                         part["source"] = str(image)
         if getattr(self, "ling32", False):   # the thinking switch is always explicit (the template's own default is ON): the request's, else the config's `thinking`
             kwargs = {**kwargs, "enable_thinking": ling32_dialect.wants_thinking(kwargs)}
+        self._read_videos(messages, req, cancel)
         fetched = self._note_unreadable_tool_images(messages, cancel)
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
         if force and (not thinking_enabled(kwargs) or self.inkling):   # Inkling: the call opens the reply (no thinking pass to wait for)
