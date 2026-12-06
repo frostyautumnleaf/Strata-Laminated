@@ -419,5 +419,34 @@ class Served(unittest.TestCase):
         self.assertIn("strata_video", str(why.exception))
 
 
+class Health(unittest.TestCase):
+    """A client learns from /health whether it may send a video (Natter reads it before it sends one)."""
+
+    def health(self, vision):
+        import http.client
+        import json
+        from serve.server import MockEngine, serve
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "ok", max_context=4096), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"), vision=vision)
+        httpd = serve(svc, port=0)
+        try:
+            c = http.client.HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=30)
+            c.request("GET", "/health")
+            return json.loads(c.getresponse().read())
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_a_server_with_a_picture_reader_takes_video(self):
+        got = self.health(Served.Reader(tempfile.mkdtemp()))
+        self.assertIs(got["video"], True)
+        self.assertIs(got["images"], True)
+
+    def test_a_server_without_one_does_not(self):
+        got = self.health(None)
+        self.assertIs(got["video"], False)
+        self.assertIs(got["images"], False)
+
+
 if __name__ == "__main__":
     unittest.main()

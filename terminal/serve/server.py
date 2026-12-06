@@ -8341,7 +8341,10 @@ def make_handler(svc: Service):
             elif path in ("/health", "/api/health"):
                 self._json(200, {"status": "ok", "max_context": svc.reported_ctx(), "model": svc.model,
                                  "family": svc.family,
-                                 "images": svc.has_vision(), "api_key": bool(svc.api_key),
+                                 "images": svc.has_vision(),
+                                 # a request may carry a video (serve/video.py): read in pairs of frames or as pictures, whichever the reader can,
+                                 # so it is the same as the pictures; a client that sees no such key is on a server that drops the video
+                                 "video": svc.has_vision(), "api_key": bool(svc.api_key),
                                  "image_generation": svc.images is not None,
                                  "loaded": svc.loaded(), "service": "strata",
                                  # /v1/chat/completions renders `chat_template_kwargs.tools` and parses against `tools`
