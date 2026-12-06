@@ -46,7 +46,7 @@ Ready-made downloads come from upstream and do **not** contain these changes. [B
 ### Qwen4 files as published
 
 Setup and the engine read the Unsloth shards directly, including with `--model-path`. No 40-block split copy is written.
-[Qwen4 recipe](docs/QWEN4_35B.md).
+[Build and run Qwen4](#qwen4).
 
 ### System messages mid-chat
 
@@ -202,6 +202,126 @@ cd Strata-Laminated && ./setup.sh --build
 ```
 
 `--build` matters: without it, setup may fetch a ready-made upstream engine that has none of the engine changes above.
+
+> [!IMPORTANT]
+> Setup cannot compile the Qwen4-35B-A3B engine. Even with `--build` it looks for upstream's ready-made one, without
+> these changes. Build Qwen4 by hand, as below.
+
+<a id="qwen4"></a>
+
+### Qwen4-35B-A3B, with pictures and drafting
+
+For Linux with an NVIDIA card, the CUDA toolkit, CMake, Ninja, a C++ compiler and Python 3.10 or newer. Run every command
+from the `Strata-Laminated` folder. Nothing here downloads a model.
+
+[Autumn Natter](https://github.com/frostyautumnleaf/autumn-natter) users can skip this: **Install** for Strata under Program in the
+settings does the building and preparing.
+
+**1. Model files.** Put these from [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) in
+`models/`:
+
+| File | For |
+| --- | --- |
+| `Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf` | The model |
+| `Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf` | The model's second half, found beside the first |
+| `mmproj-BF16.gguf` | Pictures (optional) |
+| `mtp-Qwen4-35B-A3B-Q8_0.gguf` (in `MTP/`) | Drafting (optional) |
+
+**2. Python packages**
+
+```sh
+python3 -m venv .venv
+```
+
+```sh
+.venv/bin/pip install -r terminal/requirements.txt
+```
+
+**3. The engine.** It is compiled for Qwen4's shape (`q4_lite`) and runs no other model family.
+
+```sh
+cmake -S engine -B build-q4lite -G Ninja -DCMAKE_BUILD_TYPE=Release \
+      -DSTRATA_ENABLE_CUDA=ON -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_Q6K_EXPERTS=ON \
+      -DSTRATA_BUILD_TESTS=OFF -DSTRATA_GEOMETRY=q4_lite -DCMAKE_CUDA_ARCHITECTURES=native
+```
+
+```sh
+cmake --build build-q4lite --target strata -j8
+```
+
+`./build-q4lite/strata --geometry` should print `q4_lite`. `native` builds for the cards in this PC. For another PC, name
+them: `75` (RTX 20), `86` (RTX 30), `89` (RTX 40), `120` (RTX 50), or a list such as `"86;120"`. Pascal and Volta cards
+also need `-DSTRATA_EXPERIMENTAL_SM60=ON` and a CUDA 12 toolkit.
+
+**4. The picture reader** (skip without pictures)
+
+```sh
+cmake -S terminal/tools/vision -B build-vision -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_PORTABLE=OFF
+```
+
+```sh
+cmake --build build-vision --target strata-vision -j8
+```
+
+This one reads pictures on the CPU and uses no graphics memory. For one that runs on the card, add
+`-DSTRATA_VISION_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=native` to the first command, then set `"gpu": true` below.
+
+**5. Prepare the model.** The pack is a small index beside the files, about 0.8 GB. The model itself is not copied.
+
+```sh
+.venv/bin/python terminal/tools/iq_pack.py --gguf models/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --out pack-qwen4 --compat-bf16
+```
+
+```sh
+PYTHONPATH=terminal .venv/bin/python -c "from strata_control import qwen4_family as q; q.write_uniform_profile('expert-profile.bin')"
+```
+
+For drafting, also make the draft layer (about 1.9 GB):
+
+```sh
+.venv/bin/python terminal/tools/mtp_qwen4_rt.py --gguf models/mtp-Qwen4-35B-A3B-Q8_0.gguf --out mtp-qwen4
+```
+
+**6. Save this as `qwen4.json`**
+
+```json
+{
+  "exe": "build-q4lite/strata",
+  "arch": "qwen4exp_q4_lite",
+  "model_name": "qwen4-35b-a3b-ud-q4_k_xl",
+  "tokenizer": "pack-qwen4/tokenizer",
+  "args": ["--pack", "pack-qwen4",
+           "--native", "models/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+           "--expert-profile", "expert-profile.bin",
+           "--expert-cache", "auto", "--prefill", "4096",
+           "--max-context", "32768", "--kv", "fp16",
+           "--spec", "2", "--vram-reserve-mib", "512", "--vision"],
+  "qwen4_mtp": "mtp-qwen4",
+  "qwen4_mtp_mode": "on",
+  "qwen4_mtp_spec": 3,
+  "vision": {
+    "exe": "build-vision/bin/strata-vision",
+    "mmproj": "models/mmproj-BF16.gguf",
+    "model": "models/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+    "gpu": false,
+    "max_tokens": 300
+  },
+  "env": {"STRATA_NO_ARENA_THP": "1"}
+}
+```
+
+- **No pictures:** remove `"--vision"` and the `"vision"` section.
+- **No drafting:** remove the three `qwen4_mtp` lines.
+- **Several cards:** add `"gpu": [0, 1, 2]`. The layers are split between them.
+
+**7. Start it**
+
+```sh
+.venv/bin/python terminal/serve/server.py --engine strata --config qwen4.json --port 8095
+```
+
+Then open `http://127.0.0.1:8095/` to chat, or point an app at `http://127.0.0.1:8095/v1`. After a `git pull`, repeat
+steps 3 and 4. [Measurements and tuning](docs/QWEN4_35B.md).
 
 ### Upstream release builds
 
