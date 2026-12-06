@@ -26,6 +26,10 @@ struct ImageU8 {
 struct PreparedImage {
     int w = 0, h = 0;               // the size the tower sees (multiples of patch * merge)
     std::vector<float> chw;         // 3 * h * w, normalised, channel planes
+    // The second frame of a temporal pair of a video (Qwen's patch embedding reads two frames at once: its two temporal taps are applied to the first and to
+    // this one), the same size as the first and prepared the same way.  Empty for a still picture, which feeds both taps with `chw`.  A tower that does not read
+    // this field would read the pair as its first frame alone, so a reader that cannot (the SYCL and Metal ones) never takes a pair: see own_reader.cpp.
+    std::vector<float> chw2;
 };
 
 struct Size2 {
@@ -50,6 +54,11 @@ void resize_pad_ceil(const ImageU8& src, ImageU8& dst, Size2 target);
 // The resized picture (before the normalisation) is returned in `resized` when it is not null (for tests).
 bool prepare_image(const ImageU8& src, const VitGeometry& g, int min_tokens, int max_tokens, PreparedImage& out, std::string& err,
                    ImageU8* resized = nullptr);
+
+// The preparation of a frame pair (or of a single frame, `b` null) of a video: no limit on the size, because the server sized the frames to the video's own
+// budget; the sides are only brought to multiples of patch * merge.  The second frame is brought to the size of the first (a pair of frames that do not
+// agree is a malformed request, but not one worth refusing).  The picture is a group of the video: one `chw` and, for a pair, one `chw2`.
+bool prepare_frames(const ImageU8& a, const ImageU8* b, const VitGeometry& g, PreparedImage& out, std::string& err);
 
 // the size prepare_image would give (no pixels touched)
 Size2 prepared_size(int w, int h, const VitGeometry& g, int min_tokens, int max_tokens);

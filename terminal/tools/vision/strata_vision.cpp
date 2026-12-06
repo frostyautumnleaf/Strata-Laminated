@@ -7,8 +7,9 @@
 //   strata-vision --mmproj <mmproj.gguf> [--model <text model .gguf>] [--gpu] [--threads N] [--max-tokens N] [--min-tokens N]
 // --model, --tower and --flash-attn are still accepted (the server and older run configs pass them); our tower needs no text model and has no such switch.
 //
-// Resident: prints "READY <n_embd> own", then per stdin line
+// Resident: prints "READY <n_embd> own" ("... own video" when it reads temporal pairs of video frames), then per stdin line
 //   ENC <image path> <output path>   ->  "OK <n_tokens> <nx> <ny> <ms>"  or  "ERR <message>"
+//   ENCV <frame> <second frame, or -> <output path>   the same for one group of a video (see own/own_reader.h)
 //   QUIT
 // The output file is  int32 {0x31455653 'SVE1', n_tokens, nx, ny, n_embd}  then float32 [n_tokens][n_embd],
 // row i at grid position (x = i % nx, y = i / nx).

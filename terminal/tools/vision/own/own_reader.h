@@ -1,6 +1,11 @@
 // tools/vision/own/own_reader.h - strata-vision's reader loop on our own tower (`--tower own`): the same protocol as the mtmd one.
 //
-//   prints "READY <out_dim> own", then per stdin line  ENC <image> <output>  ->  "OK <n_tokens> <nx> <ny> <ms>"  or  "ERR <message>";  QUIT ends.
+//   prints "READY <out_dim> own" (a reader that reads video says "READY <out_dim> own video"), then per stdin line  ENC <image> <output>  ->  "OK <n_tokens> <nx> <ny> <ms>"  or
+//   "ERR <message>";  QUIT ends.
+//   ENCV <frame> <frame2 | -> <output>  is the same for one temporal group of a video: the two frames (a "-" for the second means a group of one frame) go through
+//   the two temporal taps of the patch embedding, as Qwen's video processors do, and come out as one picture of nx * ny tokens.  The names hold no space.  The
+//   frames are not resized to a limit (the server sized them to the video's own budget); only to multiples of patch * merge.  A reader that does not say "video"
+//   answers ENCV with an ERR line.
 //   The output file is int32 {0x31455653 'SVE1', n_tokens, nx, ny, n_embd} then float32 [n_tokens][n_embd] (row i at x = i % nx, y = i / nx).
 #pragma once
 

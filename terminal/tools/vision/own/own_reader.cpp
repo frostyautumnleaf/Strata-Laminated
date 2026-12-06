@@ -32,6 +32,23 @@ bool parse_enc(const std::string& line, std::string& img, std::string& out) {
     return !img.empty() && !out.empty();
 }
 
+// "ENCV <frame> <frame2 or -> <out>": three words, none with a space (the server names its files itself)
+bool parse_encv(const std::string& line, std::string& a, std::string& b, std::string& out) {
+    if (line.rfind("ENCV ", 0) != 0) return false;
+    const std::string rest = line.substr(5);
+    const size_t s1 = rest.find(' ');
+    if (s1 == std::string::npos || s1 == 0) return false;
+    const size_t s2 = rest.find(' ', s1 + 1);
+    if (s2 == std::string::npos || s2 == s1 + 1) return false;
+    a = rest.substr(0, s1);
+    b = rest.substr(s1 + 1, s2 - s1 - 1);
+    out = rest.substr(s2 + 1);
+    return !out.empty() && out.find(' ') == std::string::npos;
+}
+
+// The most image tokens one group of a video may be (the app allows up to 16,384 for a picture): the server's budget keeps a group far under it
+constexpr int kVideoGroupMaxTokens = 16384;
+
 }  // namespace
 
 bool own_reader_inject_failure(const char* point) {
@@ -92,6 +109,16 @@ int own_reader_run(const OwnReaderOptions& o) {
     }
     std::fprintf(stderr, "strata-vision: own tower (%s, %d layers, width %d) loaded in %.1f s, %s\n", geo.projector.c_str(), geo.layers, geo.width,
                  std::chrono::duration<double>(clock::now() - load_t0).count(), o.gpu ? "on the GPU" : ("on the CPU, " + std::to_string(threads) + " threads").c_str());
+    // Whether this reader takes a temporal pair of frames.  The CPU towers do when the file has the two taps; the CUDA and HIP tower likewise.  The SYCL and Metal
+    // towers read `chw` alone, so they must never be handed a pair: it would be read as its first frame, silently.
+    bool pairs = false;
+    if (!o.gpu) {
+        pairs = fast ? fast->reads_pairs() : cpu->reads_pairs();
+    } else {
+#if defined(STRATA_VIT_CUDA) || defined(STRATA_VIT_HIP)
+        pairs = geo.patch_taps == 2;
+#endif
+    }
     auto encode = [&](const PreparedImage& prep, std::vector<float>& rows, int& nx, int& ny, std::string& e) {
 #ifdef STRATA_VIT_GPU
         if (gpu) return gpu->encode(prep, rows, nx, ny, e);
@@ -117,23 +144,46 @@ int own_reader_run(const OwnReaderOptions& o) {
             return fail("the vision encoder failed its warm-up (" + err + ")", 1);
     }
 #endif
-    std::printf("READY %d own\n", geo.out_dim);   // the third word names the reader (a server reads only the start: "READY")
+    std::printf("READY %d own%s\n", geo.out_dim, pairs ? " video" : "");   // the third word names the reader, the fourth says it reads video (a server that does not look reads only "READY")
     std::fflush(stdout);
 
     std::string line;
     while (std::getline(std::cin, line)) {
         while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
         if (line == "QUIT") break;
-        std::string img, out;
-        if (!parse_enc(line, img, out)) { std::printf("ERR expected: ENC <image> <output>\n"); std::fflush(stdout); continue; }
+        std::string img, img2, out;
+        const bool video = line.rfind("ENCV ", 0) == 0;
+        if (video ? !parse_encv(line, img, img2, out) : !parse_enc(line, img, out)) {
+            std::printf(video ? "ERR expected: ENCV <frame> <frame2 or -> <output>\n" : "ERR expected: ENC <image> <output>\n");
+            std::fflush(stdout);
+            continue;
+        }
+        if (video && !pairs) {
+            std::printf("ERR this picture reader does not read video (its file has one temporal tap, or this build's GPU reader reads pictures only)\n");
+            std::fflush(stdout);
+            continue;
+        }
         const auto t0 = clock::now();
-        ImageU8 src;
+        ImageU8 src, src2;
         PreparedImage prep;
         if (!image_load_file(img, src, err)) { std::printf("ERR cannot read the image %s\n", img.c_str()); std::fflush(stdout); continue; }
-        if (!prepare_image(src, geo, o.min_tokens, o.max_tokens, prep, err)) { std::printf("ERR the image could not be preprocessed (%s)\n", err.c_str()); std::fflush(stdout); continue; }
+        if (video) {
+            const bool second = img2 != "-";
+            if (second && !image_load_file(img2, src2, err)) { std::printf("ERR cannot read the image %s\n", img2.c_str()); std::fflush(stdout); continue; }
+            if (!prepare_frames(src, second ? &src2 : nullptr, geo, prep, err)) { std::printf("ERR the frames could not be preprocessed (%s)\n", err.c_str()); std::fflush(stdout); continue; }
+        } else if (!prepare_image(src, geo, o.min_tokens, o.max_tokens, prep, err)) {
+            std::printf("ERR the image could not be preprocessed (%s)\n", err.c_str());
+            std::fflush(stdout);
+            continue;
+        }
         const int n_expect = (prep.w / geo.align()) * (prep.h / geo.align());
+        if (video && n_expect > kVideoGroupMaxTokens) {
+            std::printf("ERR a group of the video became %d image tokens, over the limit of %d; send smaller frames\n", n_expect, kVideoGroupMaxTokens);
+            std::fflush(stdout);
+            continue;
+        }
         // never silently produce many times the budget (I7, #3690): over the limit (a rounding margin of an eighth) the picture is refused
-        if (o.max_tokens > 0 && n_expect > o.max_tokens + o.max_tokens / 8) {
+        if (!video && o.max_tokens > 0 && n_expect > o.max_tokens + o.max_tokens / 8) {
             std::printf("ERR the picture became %d image tokens, over the limit of %d (vision.max_tokens); send a smaller picture or raise the limit\n", n_expect,
                         o.max_tokens);
             std::fflush(stdout);

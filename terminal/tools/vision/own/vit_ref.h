@@ -26,7 +26,11 @@ public:
 
     // img: a prepared picture (sides multiples of patch * merge).  rows: nx * ny rows of out_dim floats, row i at grid position (i % nx, i / nx).
     // threads <= 0: all hardware threads.
+    // A picture with a second frame (img.chw2) is a temporal pair: the first tap reads the first frame and the second tap the second one.
     bool encode(const PreparedImage& img, int threads, std::vector<float>& rows, int& nx, int& ny, std::string& err) const;
+
+    // True when the file has the two taps, so a pair can be read at all.
+    bool reads_pairs() const { return !patch_w1_.empty(); }
 
     const VitGeometry& geometry() const { return g_; }
 
@@ -39,6 +43,7 @@ private:
     // and CUDA backends do; it shows how much of a difference to mtmd is that rounding and how much is the maths.  0: no rounding (the reference).
     int act_round_ = 0;               // 0 none, 1 BF16, 2 F16
     std::vector<float> patch_w_;      // [width][3 * patch * patch], the taps summed
+    std::vector<float> patch_w0_, patch_w1_;   // the two taps apart, for a temporal pair of video frames (empty when the file has one tap)
     std::vector<float> patch_b_, pos_, post_w_, post_b_, mm0_w_, mm0_b_, mm2_w_, mm2_b_;
     std::vector<Layer> layers_;
 };

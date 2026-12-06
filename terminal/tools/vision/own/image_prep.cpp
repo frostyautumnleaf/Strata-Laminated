@@ -45,6 +45,32 @@ Size2 prepared_size(int w, int h, const VitGeometry& g, int min_tokens, int max_
     return smart_resize(w, h, g.align(), min_px, max_px);
 }
 
+// (v / 255 - mean) / std per channel, planar CHW float32
+static void normalise(const ImageU8& r, const VitGeometry& g, std::vector<float>& chw) {
+    const size_t n = (size_t) r.w * r.h;
+    chw.resize(3 * n);
+    for (size_t i = 0; i < n; ++i)
+        for (int c = 0; c < 3; ++c) chw[c * n + i] = ((float) r.rgb[i * 3 + c] / 255.0f - g.mean[c]) / g.stdv[c];
+}
+
+bool prepare_frames(const ImageU8& a, const ImageU8* b, const VitGeometry& g, PreparedImage& out, std::string& err) {
+    auto ok = [](const ImageU8& p) { return p.w > 0 && p.h > 0 && p.rgb.size() == (size_t) p.w * p.h * 3; };
+    if (!ok(a) || (b && !ok(*b))) { err = "the picture is empty"; return false; }
+    const Size2 t = smart_resize(a.w, a.h, g.align(), 0, 0);
+    if (t.w <= 0 || t.h <= 0) { err = "the picture has no usable size"; return false; }
+    ImageU8 ra, rb;
+    resize_pad_ceil(a, ra, t);
+    out.w = t.w;
+    out.h = t.h;
+    normalise(ra, g, out.chw);
+    out.chw2.clear();
+    if (b) {
+        resize_pad_ceil(*b, rb, t);
+        normalise(rb, g, out.chw2);
+    }
+    return true;
+}
+
 bool prepare_image(const ImageU8& src, const VitGeometry& g, int min_tokens, int max_tokens, PreparedImage& out, std::string& err, ImageU8* resized) {
     if (src.w <= 0 || src.h <= 0 || src.rgb.size() != (size_t) src.w * src.h * 3) { err = "the picture is empty"; return false; }
     const Size2 t = prepared_size(src.w, src.h, g, min_tokens, max_tokens);

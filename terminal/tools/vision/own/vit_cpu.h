@@ -33,6 +33,9 @@ public:
     // img: a prepared picture.  rows: nx * ny rows of out_dim floats.  threads <= 0: half the hardware threads, at most 16.
     bool encode(const PreparedImage& img, int threads, std::vector<float>& rows, int& nx, int& ny, std::string& err);
 
+    // A picture with a second frame (img.chw2) is a temporal pair of a video: the first tap of the patch embedding reads the first frame, the second tap the second.
+    bool reads_pairs() const;
+
     const VitGeometry& geometry() const;
     const char* isa_name() const;
 

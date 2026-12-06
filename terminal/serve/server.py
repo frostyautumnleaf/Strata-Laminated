@@ -3359,6 +3359,8 @@ class Vision:
         self.cpu_only = not cfg.get("gpu")              # a CPU reader by choice: an on-demand start asks the expert cache for nothing
         self.cpu_note = None                            # why, in words for the person (strata_control/reader_room.py), when the card had no room
         self.reader = None                              # "own" (Strata's) or "mtmd" (llama.cpp's) from the READY line; None for an older reader
+        self.video = None                               # True when the reader's READY line says "video" (it reads a temporal pair of frames, ENCV); False once it
+                                                        # started without; None until it has started
         self.proc = None
         self.stopped = True
         self.lock = threading.RLock()
@@ -3534,6 +3536,7 @@ class Vision:
         # Since 0.2.16 strata-vision has no other reader to fall back on: a GPU reader that does not start is replaced by the CPU reader (_start).
         words = line.split()
         self.reader = words[2] if len(words) > 2 else None
+        self.video = "video" in words[3:]
 
     #: how long a reader that has already ended may still hold its output pipe open (a debugger attached to it, a child it started) before the start is
     #: judged: the pipe's end does not come, the process's end is what counts.
@@ -3625,13 +3628,27 @@ class Vision:
             self.spawn, self.fallback, self.on_cpu = self.gpu_spawn, self.cpu_spawn, False
             self.cpu_note = None
 
+    def _bytes_of(self, source) -> bytes:
+        return self.normalize(source if isinstance(source, bytes) else self.load(source))
+
+    def _key_of(self, source) -> tuple[str, bytes, bytes | None]:
+        """(the cache key, the bytes of the picture, the bytes of its second frame or None).  A source is a picture (what load() reads, or its bytes) or a
+        temporal group of a video, `(first, second)` with `second` None for a frame alone; the key of a group is the hash of its frames in order, so a
+        group is never taken for a picture and the same two frames in the other order are another group."""
+        if isinstance(source, tuple):
+            first = self._bytes_of(source[0])
+            second = None if source[1] is None else self._bytes_of(source[1])
+            digest = hashlib.sha256(first + b"\x00group\x00" + (second if second is not None else b"-")).hexdigest()[:32]
+            return digest, first, second
+        data = self._bytes_of(source)
+        return hashlib.sha256(data).hexdigest()[:32], data, None
+
     def all_cached(self, sources: list) -> bool:
         """Every picture of `sources` was encoded already (a conversation sends its pictures with each turn): no reader has to run."""
         try:
             with self.lock:
                 self._ensure_dir()
-                return all(hashlib.sha256(self.normalize(src if isinstance(src, bytes) else self.load(src))).hexdigest()[:32] in self.cache
-                           for src in sources)
+                return all(self._key_of(src)[0] in self.cache for src in sources)
         except (ValueError, OSError):
             return False                                # encode() says what is wrong with it
 
@@ -3761,11 +3778,14 @@ class Vision:
             out.append(self.encode(src, keep=[p for p, _ in out]))
         return out
 
-    def encode(self, source: str | bytes, keep=()) -> tuple[Path, int]:
-        """-> (embeddings file, number of image tokens).  `source`: what load() reads, or the image's bytes.
+    def encode(self, source, keep=()) -> tuple[Path, int]:
+        """-> (embeddings file, number of image tokens).  `source`: what load() reads, or the image's bytes, or a temporal group of a video, `(first, second)`
+        (`second` None for a frame alone), which the reader takes as one picture through the two temporal taps of its patch embedding (`ENCV`).
         `keep`: files the caller still needs (never evicted by this call)."""
-        data = self.normalize(source if isinstance(source, bytes) else self.load(source))
-        key = hashlib.sha256(data).hexdigest()[:32]
+        key, data, second = self._key_of(source)
+        group = isinstance(source, tuple)
+        if group and not self.video and self.video is not None:
+            raise ValueError("this picture reader does not read video: update the engine")
         with self.lock:
             if self._ensure_dir() and self.alive():
                 self.restart()              # #5755: that reader's cwd is the removed folder, so the file written below is
@@ -3776,17 +3796,25 @@ class Vision:
             if self.proc is None or self.proc.stdin is None:           # an elastic encoder not started yet, or one that was unloaded
                 raise ValueError("the picture reader is not running")
             img, out = self.dir / f"{key}.img", self.dir / f"{key}.sve"
+            img2 = self.dir / f"{key}.2.img"
             img.write_bytes(data)
+            if second is not None:
+                img2.write_bytes(second)
+            # a picture is `ENC <image> <out>`; a group of a video is `ENCV <frame> <second frame, or - for none> <out>` (the names hold no space: #480)
+            ask = (f"ENCV {img.name} {img2.name if second is not None else '-'} {out.name}" if group else f"ENC {img.name} {out.name}")
             try:
-                self.proc.stdin.write(f"ENC {img.name} {out.name}\n")      # relative to the encoder's cwd (#480)
+                self.proc.stdin.write(ask + "\n")                          # relative to the encoder's cwd (#480)
                 self.proc.stdin.flush()
                 try:
                     line = self._readline(VISION_ENCODE_S, "the image could not be read").strip()
                     if line.startswith("ERR cannot read the image"):
                         converted = self.normalize(data, force=True)
-                        if converted != data:
+                        converted2 = self.normalize(second, force=True) if second is not None else None
+                        if converted != data or (second is not None and converted2 != second):
                             img.write_bytes(converted)
-                            self.proc.stdin.write(f"ENC {img.name} {out.name}\n")
+                            if second is not None:
+                                img2.write_bytes(converted2)
+                            self.proc.stdin.write(ask + "\n")
                             self.proc.stdin.flush()
                             line = self._readline(VISION_ENCODE_S, "the image could not be read").strip()
                 except RuntimeError as e:                 # silent for VISION_ENCODE_S: the encoder was ended (#1317)
@@ -3794,11 +3822,13 @@ class Vision:
                     raise ValueError(str(e)) from None
             finally:                                                   # #352: also when the encoder's pipe is gone
                 img.unlink(missing_ok=True)
+                img2.unlink(missing_ok=True)
             if not line.startswith("OK"):
                 raise ValueError("the image could not be read: " + (line[4:] if line.startswith("ERR") else
                                                                      "the vision encoder stopped"))
             self.cache[key] = (out, int(line.split()[1]))
-            self.warn_if_over_limit(self.cache[key][1])
+            if not group:                                               # a group of a video has its own budget, not the limit of one picture
+                self.warn_if_over_limit(self.cache[key][1])
             if not self.cache_batches:
                 held = {str(p) for p in keep} | {str(out)}
                 for old in list(self.cache):                           # oldest first, but never one still in use
@@ -6030,8 +6060,19 @@ class Service:
                              "'vision'), so it cannot read videos")
         asked = req.get("strata_video") if isinstance(req, dict) else None
         if asked is not None and not isinstance(asked, dict):
-            raise ValueError('strata_video must be an object: {"fps": 2, "max_frames": 32, "max_tokens": 8192}')
-        return video.expand(messages, asked, offline=self.offline, cancel=cancel)
+            raise ValueError('strata_video must be an object: {"fps": 2, "max_frames": 768, "max_tokens": 12288}')
+        # A picture reader that reads temporal pairs of frames (its READY line says "video") reads the video the way the model was trained on it: two frames to
+        # a group.  Any other reader, and the engines that read pictures themselves, get every frame as a picture.  An elastic reader that has not started yet
+        # does not know: it is started now, as the first picture would start it, under the turn the encodes take.
+        pairs = False
+        if isinstance(self.vision, Vision):
+            if self.vision.video is None:
+                with self._turn(cancel):
+                    self._vision_up()
+                    if not self.vision.alive():
+                        self.vision.restart()
+            pairs = bool(self.vision.video)
+        return video.expand(messages, asked, pairs=pairs, offline=self.offline, cancel=cancel)
 
     def forget_prompt(self, ids):
         if self.prompts is not None:
@@ -6080,7 +6121,7 @@ class Service:
             kind_mod = inkling_kind if self.inkling else ling32_kind if getattr(self, "ling32", False) else hy4_kind
             if (getattr(self.engine, "info", None) or {}).get("images") != 1:
                 raise ValueError(kind_mod.NO_IMAGES_REPLY)
-            if self.offline and any(src.startswith(("http://", "https://")) for src in images):
+            if self.offline and any(isinstance(src, str) and src.startswith(("http://", "https://")) for src in images):
                 raise ValueError("offline mode cannot download an image URL; send a data: image instead")
             sizes: list[int] = []
 
@@ -6120,7 +6161,7 @@ class Service:
                 self.embeddings.hy4 = written
             images = []
         if images:
-            if self.offline and any(src.startswith(("http://", "https://")) for src in images):
+            if self.offline and any(isinstance(src, str) and src.startswith(("http://", "https://")) for src in images):
                 raise ValueError("offline mode cannot download an image URL; send a data: image instead")
             if self.vision is None:
                 raise ValueError("this server was started without the vision encoder (run setup again and choose "
@@ -6130,6 +6171,8 @@ class Service:
             def fetch(src):
                 if cancel is not None and cancel.is_set():
                     raise ClientGone()
+                if not isinstance(src, str):                  # a temporal group of a video: its frames are in the request
+                    return src
                 return fetched[src] if src in fetched else Vision.download(src) \
                     if src.startswith(("http://", "https://")) else src
             images = [fetch(src) for src in images]
@@ -8782,10 +8825,10 @@ def make_handler(svc: Service):
             in (["*"]: every page) could name any file and, CORS allowing, read what the model says about it.  data:
             and http(s) images are the page's own to send; files come from Strata's own page, a trusted origin or a
             client that is no browser.  ValueError (a 400)."""
-            if self._foreign_origin() and any(not src.startswith(("data:", "http://", "https://"))
-                                              for src in images_of(messages)):
+            if self._foreign_origin() and any(isinstance(src, str) and not src.startswith(("data:", "http://", "https://"))
+                                              for src in images_of(messages) + video.videos_of(messages)):
                 raise ValueError("a web page of another origin cannot have a file on this computer read as an "
-                                 "image: send it as a data: URL (or add the page's origin to the config's "
+                                 "image or a video: send it as a data: URL (or add the page's origin to the config's "
                                  "trusted_origins)")
 
         def _settings(self):

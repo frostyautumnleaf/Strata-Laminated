@@ -539,6 +539,21 @@ class OverHttp(Server):
             code, r = self.post(body(src), headers={"Origin": "https://evil.example.com"})
             self.assertNotIn("another origin", json.dumps(r))
 
+    def test_a_foreign_page_cannot_name_a_file_as_a_video(self):
+        """A video is read from a file on this computer as a picture is, so the same rule holds: another origin sends it as data:."""
+        def body(src):
+            return {"model": "m", "input": [{"role": "user", "content": [
+                {"type": "input_text", "text": "what happens?"}, {"type": "input_video", "video_url": src}]}]}
+        self.svc.cors_origins = ["*"]
+        for src in (r"\\host\share\x.mp4", "/etc/passwd", "file:///C:/x.mp4"):
+            with self.subTest(src=src):
+                code, r = self.post(body(src), headers={"Origin": "https://evil.example.com"})
+                self.assertEqual(code, 400, r)
+                self.assertIn("another origin", r["error"]["message"])
+        for src in ("data:video/mp4;base64,AAAA", "https://example.com/x.mp4"):
+            code, r = self.post(body(src), headers={"Origin": "https://evil.example.com"})
+            self.assertNotIn("another origin", json.dumps(r))
+
     def test_json_schema_text_format(self):
         self.engine.scripts = [self.tok.encode("</think>\n\n{\"n\": 3}<|im_end|>", parse_special=True)]
         self.engine.script = self.engine.scripts[0]

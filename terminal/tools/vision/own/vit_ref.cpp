@@ -184,8 +184,12 @@ bool VitRef::load(const Gguf& gg, const VitGeometry& g, std::string& err) {
     // the two temporal taps of the patch embedding are summed: a still picture is fed to both
     std::vector<float> w0, w1;
     if (!read_t(gg, "v.patch_embd.weight", w0, err)) return false;
+    patch_w0_.clear();
+    patch_w1_.clear();
     if (g.patch_taps == 2) {
         if (!read_t(gg, "v.patch_embd.weight.1", w1, err)) return false;
+        patch_w0_ = w0;
+        patch_w1_ = w1;
         for (size_t i = 0; i < w0.size(); ++i) w0[i] += w1[i];
     }
     patch_w_ = std::move(w0);
@@ -245,7 +249,26 @@ bool VitRef::encode(const PreparedImage& img, int threads, std::vector<float>& r
                 std::memcpy(a + (size_t) c * P * P + (size_t) ky * P, &img.chw[c * plane + (size_t) (py * P + ky) * img.w + (size_t) px * P], (size_t) P * sizeof(float));
     });
     std::vector<float> x((size_t) N * D);
-    gemm(A.data(), (size_t) K0, N, K0, patch_w_.data(), D, patch_b_.data(), x.data(), (size_t) D, nth);
+    if (img.chw2.empty()) {
+        gemm(A.data(), (size_t) K0, N, K0, patch_w_.data(), D, patch_b_.data(), x.data(), (size_t) D, nth);
+    } else {
+        // a temporal pair: the first tap on the first frame plus the second tap on the second one, then the bias
+        if (patch_w1_.empty()) { err = "this picture reader file has one temporal tap, so it cannot read a pair of frames"; return false; }
+        if (img.chw2.size() != img.chw.size()) { err = "the two frames of a pair differ in size"; return false; }
+        gemm(A.data(), (size_t) K0, N, K0, patch_w0_.data(), D, patch_b_.data(), x.data(), (size_t) D, nth);
+        parallel_for(N, nth, [&](int t) {
+            float* a = &A[(size_t) t * K0];
+            const int py = ty[(size_t) t], px = tx[(size_t) t];
+            for (int c = 0; c < 3; ++c)
+                for (int ky = 0; ky < P; ++ky)
+                    std::memcpy(a + (size_t) c * P * P + (size_t) ky * P, &img.chw2[c * plane + (size_t) (py * P + ky) * img.w + (size_t) px * P], (size_t) P * sizeof(float));
+        });
+        std::vector<float> y((size_t) N * D);
+        gemm(A.data(), (size_t) K0, N, K0, patch_w1_.data(), D, nullptr, y.data(), (size_t) D, nth);
+        parallel_for(N, nth, [&](int t) {
+            for (int d = 0; d < D; ++d) x[(size_t) t * D + d] += y[(size_t) t * D + d];
+        });
+    }
     A.clear();
     A.shrink_to_fit();
 
