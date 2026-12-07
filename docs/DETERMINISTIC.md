@@ -45,3 +45,9 @@ with a slower link or less of the model on it can be limited by the link.
 A small card (an RTX 3060 or a 12 GB RTX 5070 is not yet measured; an expert cache of 4,200 slots on the A6000 stands in for one and its numbers are still to come), AMD and Intel cards, Q2_0 and other packs. The switch changes only where an expert is computed and how the windows are
 sized; the answers it gives are the card's own, and they are not the same as the default's (the default's answers depend on the timing
 of that run).
+
+## Qwen4-35B-A3B (the `q4_lite` shape)
+
+The switch is read in the same program that serves Qwen4's Unsloth files, so it applies there. It was measured only on
+Qwen3.8-Flash-Next (above). On Qwen4 an explicit `--pcie-frac` in the run's arguments is kept (the engine says so at start), so
+a run that must repeat has to leave it out. More in [QWEN4_35B.md](QWEN4_35B.md#15-repeatable-answers-on-this-path).

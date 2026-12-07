@@ -322,3 +322,42 @@ top-k per verify row, where vLLM's `index_share_for_mtp_iteration` reuses the an
 (a speed/accuracy trade-off to measure, not a correctness fix).  Per-slot DFlash2 drafts on a layer split still
 need serial windows (`--batch-groups 1`), where a draft-carrying window holds 8 rows: at 16 slots every row is a
 slot's token, so nothing is left to draft with - the reason `--batch-mtp` reads the same there.
+
+## 14. What the 0.2.28 engine does for the Unsloth GGUF files, by card
+
+These are the changes upstream's 0.2.28 brought to the `--native <shard 1>` path (the `strata` engine built with
+`-DSTRATA_GEOMETRY=q4_lite`, the one this page builds). They are in the source and need no flag unless the table says so.
+Numbers are upstream's, measured on the cards named; nothing here was measured on an RTX 3060 (compute capability 8.6).
+
+| Change | Switch | Default on 8.6 (RTX 30) | Default on 8.9 / 12.0 (RTX 40 / 50) | Measured by upstream |
+| --- | --- | --- | --- | --- |
+| Prompt experts on the fused tensor-core kernels: Q4_K / Q5_K gate/up with a Q5_K / Q6_K down (UD-Q4_K_XL, UD-Q5_K_XL, UD-Q6_K_XL), and UD-IQ4_XS | `STRATA_PF_FUSED_KQD` | on | on | RTX 3090 (8.6), 4090, 5090 |
+| Decode experts on 16 warps a block (K-quant and Q8_0 experts of an n_embd 2048 model). Same bits | `STRATA_GU_NT512` | **off** (no gain on an RTX 3090) | on | RTX 5090 +4.6 % (UD-Q4_K_XL), RTX 4090 +1.9 %; RTX 3090 +0 % |
+| Hyper-connection down kernel, one row per warp for a one-token step (more blocks on a big card). Same bits | `STRATA_GR_DOWN_RPW` (1, 2 or 4) | 1 at one token, 4 for windows | same | RTX 5090 UD-Q4_K_XL plain decode 281 to 289 tok/s (+3 %); 8.6 not measured |
+| Suffix drafter with a consensus lookup and a numeric progression, for answers that repeat earlier text (JSON, tables, counting) | `STRATA_SUFFIX_CONS`, `STRATA_SUFFIX_DIGIT0` | off | off | opt-in; read by the server's GGUF path (`generate.cpp`), not measured here |
+| The PLE table counts only the experts the card will not hold when the engine decides whether to keep it in RAM | none | on (Linux) | on | |
+
+To try the 16-warp decode kernels on a 30-series card, start the engine with `STRATA_GU_NT512=1` and compare decode speed
+with it unset, alternating the two several times: upstream found no gain on the RTX 3090, and the 3060 has not been measured.
+The logits are the same either way (upstream checked all 36 golden probes on an RTX 5090).
+
+The Strata packs of the `strata-q4-lite` engine (the `.strata` builds) have their own, separate work in 0.2.28 (pictures,
+batching, an int8 prefill on AMD cards, Volta prompts). It does not apply to these files. See the settings page for every switch.
+
+This fork also carries, for this path, `STRATA_KQ_MULTI` (CPU experts for several tokens at once) and `STRATA_PF_PIN_GEMM`
+(the same bits whatever the chunk width); see the README.
+
+## 15. Repeatable answers on this path
+
+`--deterministic` / `STRATA_DETERMINISTIC=1` is read by the same `main()` that serves the GGUF files at the `q4_lite` shape,
+before the model is dispatched, so it applies here. By its code it does three things: every missed expert runs on the card
+(`--pcie-frac 1`), the prompt does not use CPU experts (`STRATA_PREFILL_CPU_SHARE=0`) and the draft window sizes follow a fixed
+cost table (`STRATA_SPEC_FIXED=1`). Details and the measurements (Qwen3.8-Flash-Next, RTX A6000) are in
+[DETERMINISTIC.md](DETERMINISTIC.md).
+
+- **An explicit `--pcie-frac` wins.** A run config that names one (for example `--pcie-frac 0.05`) keeps it, the engine prints
+  "deterministic mode: --pcie-frac 0.05 is kept ... the answers may not repeat exactly", and some experts still run on the CPU.
+  Remove the flag from the arguments of a run that must repeat.
+- It was **not measured on Qwen4** here: no run of two identical prompts was compared on the Unsloth files.
+- The pinned prompt GEMM (`STRATA_PF_PIN_GEMM=1`, this fork) makes a row's bits independent of how a prompt is chunked; it is a
+  separate switch and is not set by `--deterministic`.
