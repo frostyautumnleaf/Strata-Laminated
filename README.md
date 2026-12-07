@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/based_on-Strata_0.2.27-0ab887" alt="Based on Strata 0.2.27">
+  <img src="https://img.shields.io/badge/based_on-Strata_0.2.28-0ab887" alt="Based on Strata 0.2.28">
   <a href="LICENSE"><img src="https://img.shields.io/github/license/Niko1221/Strata" alt="MIT license"></a>
 </p>
 
@@ -24,7 +24,7 @@
 
 ## What's different
 
-Everything in upstream Strata up to 0.2.27, plus these changes.
+Everything in upstream Strata up to 0.2.28 (Control 0.1.75.2), plus these changes.
 
 | Change | What you get | Default |
 | --- | --- | --- |
@@ -32,7 +32,7 @@ Everything in upstream Strata up to 0.2.27, plus these changes.
 | [System messages mid-chat](#system-messages-mid-chat) | Later instructions reach the model as system turns | On, if the model's template allows it |
 | [Tools switched on mid-chat](#tools-switched-on-mid-chat) | A new tool is callable without changing the prompt's start | When the app asks |
 | [Live speed counters](#live-speed-counters) | Prompt and generation speeds while a reply streams, and in the log | Log: on. Stream: when the app asks |
-| [Faster small batches on Qwen3.6](#faster-small-batches-on-qwen36) | Tensor-core math for 2 to 8 tokens at a time | On |
+| [Faster small batches on Qwen3.6](#faster-small-batches-on-qwen36) | Tensor-core math for 2 to 8 tokens at a time, and a held kernel where a last wave would leave multiprocessors idle | On |
 | [Stop unsure drafts](#stop-unsure-drafts) | Skips drafts that are unlikely to be accepted | Off |
 | [CPU expert math](#cpu-expert-math) | Several tokens share one read of an expert | On, AVX2 without AVX-512 |
 | [Steadier prompt math](#steadier-prompt-math) | The same bits however a prompt is split | Off |
@@ -74,6 +74,13 @@ only the final numbers are sent.
 
 Ported from [Lamina](https://github.com/eddoursul/Lamina), for NVIDIA cards of compute capability 8.0 and newer. Output matches the old math to float rounding, not bit for bit.
 `STRATA_Q36_IL=exact` keeps the bitwise kernels.
+
+Since 2026-12-07 a 1-tile kernel with its registers held to five blocks an SM (Lamina 1ff54433f) takes products whose last wave
+of blocks would leave multiprocessors idle (for example 5,120 rows on a 70-SM card). Lamina measured the 27B's Q6_K products
+into 5,120 rows 15% sooner on an RTX 5070 Ti (decode +0.5 to 0.7%) and slower than the old kernel where the last wave was
+already full, so the launch checks the occupancy of each card first. Here the parity test passes with the new shape
+(RTX 5070 Ti, bitwise against the interleaved kernels); the speed has not been measured in this fork. It does not touch
+Qwen4's path.
 
 Measured on an RTX 5070 Ti with Qwen3.6-35B-A3B UD-Q2_K_XL: single products were 1.5 to 2.8 times as fast, and a
 1,011-token prompt read in small batches went from about 710 to 838 tok/s. [Qwen3.6 guide](docs/QWEN36.md#speed-and-exactness).
@@ -241,7 +248,7 @@ python3 -m venv .venv
 
 ```sh
 cmake -S engine -B build-q4lite -G Ninja -DCMAKE_BUILD_TYPE=Release \
-      -DSTRATA_ENABLE_CUDA=ON -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_Q6K_EXPERTS=ON \
+      -DSTRATA_ENABLE_CUDA=ON -DSTRATA_NATIVE_EXPERTS=ON \
       -DSTRATA_BUILD_TESTS=OFF -DSTRATA_GEOMETRY=q4_lite -DCMAKE_CUDA_ARCHITECTURES=native
 ```
 
@@ -336,7 +343,7 @@ The app and the one-line installers below are **upstream Strata**, without this 
 Install the app, choose a model, and start chatting. There is one installer for each system. On first start the app
 downloads the engine for your graphics card. [Help with the installer](docs/INSTALL.md#the-app).
 
-<sub>Files: `Strata-0.2.27-windows-x64-setup.exe` · `Strata-0.2.27-linux-x86_64.AppImage` · `Strata-0.2.27-macos-arm64.dmg`</sub>
+<sub>Files: `Strata-0.2.28-windows-x64-setup.exe` · `Strata-0.2.28-linux-x86_64.AppImage` · `Strata-0.2.28-macos-arm64.dmg`</sub>
 
 <p align="center">
   <img src="docs/media/app-chat.png" width="900" alt="Strata desktop app with a chat and live code preview side by side">
