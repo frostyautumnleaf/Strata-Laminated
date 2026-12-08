@@ -50,4 +50,4 @@ of that run).
 
 The switch is read in the same program that serves Qwen4's Unsloth files, so it applies there. It was measured only on
 Qwen3.8-Flash-Next (above). On Qwen4 an explicit `--pcie-frac` in the run's arguments is kept (the engine says so at start), so
-a run that must repeat has to leave it out. More in [QWEN4_35B.md](QWEN4_35B.md#15-repeatable-answers-on-this-path).
+a run that must repeat has to leave it out. More in [QWEN4_35B.md](QWEN4_35B.md#17-repeatable-answers-on-this-path).

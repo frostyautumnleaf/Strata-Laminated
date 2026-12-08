@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/based_on-Strata_0.2.28-0ab887" alt="Based on Strata 0.2.28">
+  <img src="https://img.shields.io/badge/based_on-Strata_0.2.28%2B-0ab887" alt="Based on Strata 0.2.28 and its main of 2026-12-07">
   <a href="LICENSE"><img src="https://img.shields.io/github/license/Niko1221/Strata" alt="MIT license"></a>
 </p>
 
@@ -24,7 +24,7 @@
 
 ## What's different
 
-Everything in upstream Strata up to 0.2.28 (Control 0.1.75.2), plus these changes.
+Everything in upstream Strata up to its main of 2026-12-07 (7f7dda380, after 0.2.28 and Control 0.1.75.2), plus these changes.
 
 | Change | What you get | Default |
 | --- | --- | --- |

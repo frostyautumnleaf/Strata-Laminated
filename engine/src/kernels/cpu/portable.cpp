@@ -170,10 +170,10 @@ void kqm_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*, i
 void kqm_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
     unsupported("the AVX-2 multi-token k-quant kernel");
 }
-void kq512_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) {
+void kq512_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int, bool) {
     unsupported("the AVX-512 k-quant kernel");
 }
-void kq512_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
+void kq512_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int, bool) {
     unsupported("the AVX-512 k-quant kernel");
 }
 void bf16_rows_dot_multi_avx1(const uint16_t*, int, int, const float*, int, float*) {
