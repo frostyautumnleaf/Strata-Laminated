@@ -33,6 +33,7 @@ Everything in upstream Strata up to its main of 2026-12-07 (7f7dda380, after 0.2
 | [Tools switched on mid-chat](#tools-switched-on-mid-chat) | A new tool is callable without changing the prompt's start | When the app asks |
 | [Live speed counters](#live-speed-counters) | Prompt and generation speeds while a reply streams, and in the log | Log: on. Stream: when the app asks |
 | [Faster small batches on Qwen3.6](#faster-small-batches-on-qwen36) | Tensor-core math for 2 to 8 tokens at a time, and a held kernel where a last wave would leave multiprocessors idle | On |
+| [Expert fetching on a layer split](#expert-fetching-on-a-layer-split) | The PCIe share fills each stage's expert cache, as on one card | On where it is on for one card |
 | [Prompt router, two reductions](#prompt-router-two-reductions) | The prompt path picks each token's experts with two warp reductions | On, sm_80 and newer |
 | [Stop unsure drafts](#stop-unsure-drafts) | Skips drafts that are unlikely to be accepted | Off |
 | [CPU expert math](#cpu-expert-math) | Several tokens share one read of an expert | On, AVX2 without AVX-512 |
@@ -85,6 +86,16 @@ Qwen4's path.
 
 Measured on an RTX 5070 Ti with Qwen3.6-35B-A3B UD-Q2_K_XL: single products were 1.5 to 2.8 times as fast, and a
 1,011-token prompt read in small batches went from about 710 to 838 tok/s. [Qwen3.6 guide](docs/QWEN36.md#speed-and-exactness).
+
+### Expert fetching on a layer split
+
+`STRATA_ADAPT_FETCH=2` (the PCIe share also fills the expert cache; on by default for a card of 16 GiB or less, or an RTX 30/40 card of 13 GiB or less) was
+switched off by the engine whenever `--layer-split` ran across cards. In `strata serve` it now runs on a split: each stage admits into its own card's cache and the
+residency table of every card is patched before its next window. `STRATA_ADAPT_FETCH_SPLIT=0` brings the old behaviour back; `--batch`, helper
+cards, a peer tier and the other cases the start-up line names still turn it off. Checked here only with one card split in two stages
+(`--layer-split 20`, RTX 5070 Ti, UD-Q4_K_XL, a short decode): 256 windows, 0 mismatches between the host's and each stage's residency table
+(`STRATA_ADAPT_CHECKRES=1`). **It has not been run on two or more real cards**, and the speed gain on a split was not measured. The text it
+gives is not bit-for-bit the same as without it (see [repeatable answers](docs/DETERMINISTIC.md): `--deterministic` turns it off).
 
 ### Prompt router, two reductions
 

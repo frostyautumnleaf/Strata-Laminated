@@ -16025,11 +16025,24 @@ int main(int argc, char** argv) {
             split_drive_b.pcie_num[0] = drive.d.pcie_num;
         };
         // the serial windows of one GPU, where the pool can admit (expert_pool_dispatch_multi's fetch_on)
-        const char* no_pcie_block = d_res == nullptr ? "no residency table" : xcache.slots() <= 0 ? "0-slot expert cache" : o.spec_split ? "--spec-split"
-                              : multi_gpu || !stages.empty() ? "a layer split" : peer.valid() ? "--peer-device"
-                              : remote_opt || drive.d.remote_count > 0 ? "helper GPUs" : o.adapt_async ? "--adapt-async"
-                              : o.pipeline_windows > 0 ? "--pipeline-windows" : o.batch > 0 ? "--batch" : nullptr;
+        const bool layer_split = multi_gpu || !stages.empty();
+        // what keeps a window's PCIe share from being dropped: `with_split` false reads a layer split as a block (the no-PCIe-share rule below is a
+        // one-card rule), true lets a split through (STRATA_ADAPT_FETCH on stages, below)
+        auto pcie_block_of = [&](bool with_split) -> const char* {
+            return d_res == nullptr ? "no residency table" : xcache.slots() <= 0 ? "0-slot expert cache" : o.spec_split ? "--spec-split"
+                 : (layer_split && !with_split) ? "a layer split" : peer.valid() ? "--peer-device"
+                 : remote_opt || drive.d.remote_count > 0 ? "helper GPUs" : o.adapt_async ? "--adapt-async"
+                 : o.pipeline_windows > 0 ? "--pipeline-windows" : o.batch > 0 ? "--batch" : nullptr;
+        };
+        const char* no_pcie_block = pcie_block_of(false);
         const char* fetch_off = no_pcie_block != nullptr ? no_pcie_block : adapt_overlap() ? "STRATA_ADAPT_OVERLAP=1" : nullptr;
+        // STRATA_ADAPT_FETCH on a layer split (serial windows): each stage's plan, expert cache and PCIe share are the ones the pool rebinds for a layer
+        // (drive_pool_split_impl), the admissions' slot targets are on the stage's own card, and the residency tables of every card are patched
+        // before its next window (res_sync).  STRATA_ADAPT_FETCH_SPLIT=0 keeps the one-card rule.
+        static const bool fetch_split_allowed = [] { const char* e = std::getenv("STRATA_ADAPT_FETCH_SPLIT"); return e == nullptr || std::atoi(e) != 0; }();
+        const char* fetch_gate = layer_split && fetch_split_allowed ? (pcie_block_of(true) != nullptr ? pcie_block_of(true)
+                                                                       : adapt_overlap() ? "STRATA_ADAPT_OVERLAP=1" : nullptr)
+                                                                    : fetch_off;
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
         const bool rdna23_no_pcie = strata::core::rdna23_active_for(primary_device);
 #else
@@ -16043,11 +16056,14 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata serve: STRATA_VERIFY_DEVICE_HITS=1: planning VRAM expert hits on-device "
                                      "(--pcie-frac 0: no plan/PCIe flag waits)\n");
         }
-        if (adapt_fetch() > 0) {   // STRATA_ADAPT_FETCH (opt-in; the default on a 12.x card of 16 GiB or less)
-            const char* off = drive.d.usage.empty() ? "the adaptive tier is off" : fetch_off != nullptr ? fetch_off
+        if (adapt_fetch() > 0) {   // STRATA_ADAPT_FETCH (opt-in; the default on a 12.x card of 16 GiB or less, and an sm_86 / sm_89 one of 13 GiB or less)
+            int split_pcie = drive.d.pcie_num;   // a layer split: the share of any stage
+            if (layer_split) for (int st = 0; st < split_drive.n; ++st) split_pcie = std::max(split_pcie, split_drive.pcie_num[st]);
+            const bool have_plan = layer_split && fetch_split_allowed ? split_drive.plan[0] != nullptr : drive.d.plan != nullptr;
+            const char* off = drive.d.usage.empty() ? "the adaptive tier is off" : fetch_gate != nullptr ? fetch_gate
                             : o.pcie_mode == "dma" || o.pcie_mode == "direct" ? "--pcie-mode dma / direct"
-                            : drive.d.plan == nullptr ? "no GPU plan"
-                            : drive.d.pcie_num <= 0 ? "no PCIe share"
+                            : !have_plan ? "no GPU plan"
+                            : (layer_split && fetch_split_allowed ? split_pcie : drive.d.pcie_num) <= 0 ? "no PCIe share"
                             : src.complement_ready() ? "the resident RAM mode" : nullptr;
             if (off != nullptr) {
                 if (strata::core::adapt_fetch_is_default())   // the default of a card with 16 GiB or less, not the user's setting
@@ -16062,9 +16078,10 @@ int main(int argc, char** argv) {
                 if (const char* v = std::getenv("STRATA_ADAPT_FETCH_MIN")) drive.d.fetch_min = (float) std::atof(v);
                 if (const char* v = std::getenv("STRATA_ADAPT_FETCH_MARGIN")) drive.d.fetch_margin = (float) std::atof(v);
                 std::fprintf(stderr, "strata serve: STRATA_ADAPT_FETCH=%d: the PCIe share takes each layer's most-routed "
-                                     "misses and admits those routed >= %.2f and %.2f more than a resident one%s\n",
+                                     "misses and admits those routed >= %.2f and %.2f more than a resident one%s%s\n",
                              drive.d.fetch_admit, drive.d.fetch_min, drive.d.fetch_margin,
-                             drive.d.fetch_admit == 2 ? "; the tier's own copies are off" : "");
+                             drive.d.fetch_admit == 2 ? "; the tier's own copies are off" : "",
+                             layer_split ? "; on a layer split each stage admits into its own card's cache (STRATA_ADAPT_FETCH_SPLIT=0 keeps it one-card)" : "");
             }
         }
         // #477 --expert-profile-save: what the adaptive tier learned, kept across restarts (opt-in; off: `heat` stays
