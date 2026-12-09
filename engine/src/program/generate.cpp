@@ -5209,7 +5209,10 @@ int main(int argc, char** argv) {
 #endif
     if (g_deterministic && !o.adapt_every_given && o.adapt_every != 0) {   // --deterministic: the adaptive tier's swaps follow timing, so it stays off (a --adapt-every you gave wins and is said below)
         o.adapt_every = 0;
-        std::fprintf(stderr, "strata: deterministic mode: the adaptive expert tier is off (--adapt-every 0)\n");
+        const char* af = std::getenv("STRATA_ADAPT_FETCH");
+        std::fprintf(stderr, "strata: deterministic mode: the adaptive expert tier is off (--adapt-every 0)%s%s%s\n",
+                     af != nullptr && af[0] != '\0' && af[0] != '0' ? ", so STRATA_ADAPT_FETCH=" : "", af != nullptr && af[0] != '\0' && af[0] != '0' ? af : "",
+                     af != nullptr && af[0] != '\0' && af[0] != '0' ? " has nothing to run on (give --adapt-every N as well to keep both: the answers then may not repeat exactly)" : "");
     } else if (g_deterministic && o.adapt_every > 0) {
         std::fprintf(stderr, "strata: deterministic mode: --adapt-every %d is kept, so the experts on the card may change with timing and the answers may not repeat exactly\n", o.adapt_every);
     }

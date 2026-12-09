@@ -458,6 +458,9 @@ numbers, on Strata's far longer dispatch code with no synthetic test; the draft-
 restores or floors itself. Basalt's Qwen4 work runs in its own engine (`qwen4exp/serve`, its tiers and attention kernels); its CPU commits since the
 last sync are for its STQ and i-quant types, not the Q4_K / Q5_K / Q6_K experts of the Unsloth files.
 
+Which program reads these switches: the Unsloth GGUF files run on the main `strata` engine built with `-DSTRATA_GEOMETRY=q4_lite` (`engine/src/program/generate.cpp`, which sets the
+card's defaults with `apply_nv_defaults` and reads `STRATA_ADAPT_FETCH` and `STRATA_DETERMINISTIC`). The separate `strata-q4-lite` program (`engine/src/q4lite/`, for the `.strata` builds) reads neither.
+
 The Strata packs of the `strata-q4-lite` engine (the `.strata` builds) have their own, separate work in 0.2.28 (pictures,
 batching, an int8 prefill on AMD cards, Volta prompts). It does not apply to these files. See the settings page for every switch.
 
@@ -484,6 +487,9 @@ three identical requests a server (the second and third resume 3,975 tokens from
 
 - **Between starts the text can differ.** The expert cache is sized from the free VRAM when the engine starts (2,890 slots in one start, 2,918 in the next), so which experts sit on
   the card changes with what else uses it. Within one running server the answers repeated, cold or resumed from the cache.
+- **`STRATA_ADAPT_FETCH` and `--deterministic`:** `STRATA_ADAPT_FETCH` (the PCIe share fills the expert cache) works through the adaptive tier, so `--deterministic` wins: with the tier off it
+  has nothing to run on, even when the card's default or your own setting is `2`. The engine says so at start. To keep both, give `--adapt-every N` as well; the answers then may not repeat.
+  Setting `STRATA_ADAPT_FETCH=0` beside `STRATA_DETERMINISTIC=1` changes nothing, and a run that is not deterministic keeps the card's default.
 - **An explicit `--pcie-frac` or `--adapt-every` wins** (the engine says so at start). A run config with `--pcie-frac 0.05` keeps CPU experts in play: remove it for a run that must repeat.
 - **What it costs:** the adaptive tier no longer learns the text, so the expert cache stays as the start filled it. Speed was not measured with it off here.
 - One prompt, 160 tokens, one card: this is a first check, not a guarantee. The pinned prompt GEMM (`STRATA_PF_PIN_GEMM=1`) is a separate switch and did not help.
