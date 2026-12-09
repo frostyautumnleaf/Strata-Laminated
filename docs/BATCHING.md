@@ -814,3 +814,31 @@ On top of `GEN` / `GENI`:
 
 `terminal/tools/batch_test.py` drives the engine directly: the same prompts alone, then together, compared token by token,
 and the aggregate rate.
+
+## Why four parallel chats on Qwen4-35B-A3B are far slower each than one
+
+Measured 2026-12-09 with the Unsloth UD-Q4_K_XL files on one RTX 5070 Ti (16 GiB), experts mapped from the files (`--mmap-experts`), the Q8_0 draft layer, `--max-context 32768`,
+`--spec 3`, `tools/strata_bench.py --clients 4 --runs 2` (four requests sent at the same moment; "total" is the tokens of all four over the burst's wall time, so each chat gets about a
+quarter of it):
+
+| Start | Slots | Expert cache | Total tok/s | Window |
+| --- | ---: | ---: | ---: | --- |
+| no `--batch` (requests queue) | 1 | 2,893 slots | 49.5 | one chat alone: 60 to 81 tok/s, 88 to 91% expert cache hits |
+| `--batch 4` | 4 | **1,441 slots** | 56.1 | 37.8 ms a window of 3.9 rows: CPU experts 23.4 ms, adaptive-tier wait 7.0 ms |
+| `--batch 4 --batch-mtp` | 4 | 2,370 | 74.7 | 24.9 ms: CPU experts 12.2 ms, adaptive-tier wait 4.8 ms |
+| `--batch 4 --batch-mtp --kv int8` | 4 | 3,083 | **84.5** | 21.5 ms |
+| `--batch 4 --batch-mtp --adapt-every 0` | 4 | 2,382 | 44.9 | 58.4 ms |
+
+What the numbers say:
+
+- **The slots take the expert cache's VRAM.** Each slot has a session of its own (0.74 GiB at 32K context with an fp16 K/V; the engine prints `--batch 4: the slot sessions take 2.96 GiB of VRAM on
+  CUDA0 that the expert cache would otherwise hold`). The cache halves, four conversations route to four sets of experts, and the experts a window needs are mostly not on the card: the CPU
+  pool, not the card, sets the window's time. The session grows with `--max-context`, so a long context per slot costs far more than this test's 32K.
+- **Without `--batch-mtp` the slots get no drafts,** where one chat decodes with them (about two tokens a window). `--batch-mtp` (or `STRATA_BATCH_MTP=1`) gave +33% here, and it also left more
+  of the cache (2,370 slots against 1,441). Elsewhere it has cost speed (-22% with every expert in VRAM, section above), and on a layer split with pipelined groups the engine leaves it off.
+- **A smaller K/V is VRAM for experts:** `--kv int8` gave 3,083 slots and +13% on top.
+- **Keep the adaptive tier on.** `--adapt-every 0` took the total from 74.7 to 44.9 tok/s: with several conversations the tier's swaps are what keep the cache useful.
+- **So four chats at once do not give four times the total.** Here the best arm was 84.5 tok/s for four chats (about 21 each) against 60 to 81 for one: the experts are the limit, not the batch size.
+
+To get more out of parallel chats on a card that cannot hold the experts: add `--batch-mtp`, take a smaller K/V (`--kv int8`) and a context per slot that the chats really use (`--max-context`), and fewer
+slots. One card only was measured, with a 32K context; a layer split of several cards and a 160K context per slot were not.
