@@ -828,6 +828,8 @@ quarter of it):
 | `--batch 4 --batch-mtp` | 4 | 2,370 | 74.7 | 24.9 ms: CPU experts 12.2 ms, adaptive-tier wait 4.8 ms |
 | `--batch 4 --batch-mtp --kv int8` | 4 | 3,083 | **84.5** | 21.5 ms |
 | `--batch 4 --batch-mtp --adapt-every 0` | 4 | 2,382 | 44.9 | 58.4 ms |
+| `--batch 4 --batch-mtp --kv q4_0` | 4 | 3,083 | 64.1 | 28.5 ms |
+| `--batch 4 --batch-mtp --kv k8v4` | 4 | 3,083 | 60.2 | 26.5 ms |
 
 What the numbers say:
 
@@ -837,6 +839,9 @@ What the numbers say:
 - **Without `--batch-mtp` the slots get no drafts,** where one chat decodes with them (about two tokens a window). `--batch-mtp` (or `STRATA_BATCH_MTP=1`) gave +33% here, and it also left more
   of the cache (2,370 slots against 1,441). Elsewhere it has cost speed (-22% with every expert in VRAM, section above), and on a layer split with pipelined groups the engine leaves it off.
 - **A smaller K/V is VRAM for experts:** `--kv int8` gave 3,083 slots and +13% on top.
+- **A 4-bit K/V was not faster than int8 here.** The slot sessions were smaller (0.29 GiB each with `q4_0` against 0.44 with int8) but the expert cache came out the same 3,083 slots, so the
+  saved VRAM stayed free (1.9 GiB against 1.2 GiB), and the windows took longer (28.5 and 26.5 ms against 21.5): `q4_0` and `k8v4` rotate and unpack the cache on every read. Total 64.1 and 60.2 tok/s
+  against 84.5 (the ranges do not overlap). `q4_0` is also the least precise (perplexity +8 to +12% on long documents, `docs/DETAILS.md`). Whether a longer context per slot would let the smaller cache pay was not measured.
 - **Keep the adaptive tier on.** `--adapt-every 0` took the total from 74.7 to 44.9 tok/s: with several conversations the tier's swaps are what keep the cache useful.
 - **So four chats at once do not give four times the total.** Here the best arm was 84.5 tok/s for four chats (about 21 each) against 60 to 81 for one: the experts are the limit, not the batch size.
 
