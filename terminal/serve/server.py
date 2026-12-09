@@ -4638,6 +4638,7 @@ class Service:
         self.inkling_cfg = {}                         # the run config (its inkling_image_max_mp and --vision-reader), for the cap that follows the engine's reader
         self.inkling_image_max_px = 0                # #7043: pictures for Inkling's CPU reader are scaled down to this many pixels (0: no cap; set at start-up from the config)
         self.reasoning_close_retry = False            # #1053 (opt-in): close the thinking once when a reply ends inside it
+        self.reasoning_budget_message = None          # opt-in (run config "reasoning_budget_message"): the text written into the thinking when its budget is spent, in place of REASONING_WRAP_UP's
         self.codex_compaction_cache = False           # #924 (opt-in): a Codex compaction is rendered with its conversation's tools
         self.codex_thread_titles = False              # #923 (opt-in): answer Codex's thread-title turns without the engine
         self.sampling_defaults = dict(sampling_defaults or {})   # the run config's `sampling` block
@@ -7069,7 +7070,8 @@ class Service:
                                     opener = INKLING_ANSWER_OPENER
                             else:
                                 budget = st["thinking_budget"] = None
-                            text = (getattr(parser, "wrap_up", None) or REASONING_WRAP_UP.replace(THINK_END, self.think_end)) + opener + (force or "")
+                            wrap_text = REASONING_WRAP_UP if not self.reasoning_budget_message else f"\n\n{self.reasoning_budget_message}\n{THINK_END}\n\n"
+                            text = (getattr(parser, "wrap_up", None) or wrap_text.replace(THINK_END, self.think_end)) + opener + (force or "")
                         else:
                             text = "\n" * (2 - (len(tail) - len(tail.rstrip("\n")))) + force
                         force = None
@@ -10427,6 +10429,11 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             raise SystemExit(f"[strata] config \"inkling_budget_cap\" must be true or false, not {cfg['inkling_budget_cap']!r}")
         svc.inkling_budget_cap = cfg["inkling_budget_cap"]
     svc.reasoning_close_retry = cfg.get("reasoning_close_retry") is True    # #1053: opt-in, off by default
+    if cfg.get("reasoning_budget_message") is not None:    # opt-in: what closes the thinking when reasoning_budget_tokens is spent (default: REASONING_WRAP_UP)
+        m = cfg["reasoning_budget_message"]
+        if not isinstance(m, str) or not m.strip() or THINK_END in m:
+            raise SystemExit(f"[strata] config \"reasoning_budget_message\" must be a non-empty text without {THINK_END}, not {m!r}")
+        svc.reasoning_budget_message = m.strip()
     if cfg.get("images"):                               # image generation (serve/images.py), set up by setup --images
         icfg = {k: (os.path.abspath(os.path.join(cfg.get("cwd") or ".", v))
                     if k in ("exe", "diffusion_model", "vae", "llm", "out_dir") and isinstance(v, str)
