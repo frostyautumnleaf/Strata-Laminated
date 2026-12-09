@@ -1466,7 +1466,8 @@ void usage() {
                  "  --deterministic      (or STRATA_DETERMINISTIC=1; off by default) the same prompt and settings give the\n"
                  "                       same answer on every run: every missed expert is computed on the GPU (--pcie-frac 1\n"
                  "                       when you give none) and the prompt does not use CPU experts\n"
-                 "                       (STRATA_PREFILL_CPU_SHARE=0). Decode about 3% slower with the model mostly cached\n"
+                 "                       (STRATA_PREFILL_CPU_SHARE=0); the adaptive expert tier and STRATA_ADAPT_FETCH are off\n"
+                 "                       unless you set them. Decode about 3% slower with the model mostly cached\n"
                  "  --gpu-stages         R0.9: capture the layer as three graphs (mixer / ffn+router / post)\n"
                  "                       and time them from OUTSIDE the capture.  The per-stage table on the\n"
                  "                       real graph that --stage-timing cannot give.  Prints and exits.\n"
@@ -3990,6 +3991,18 @@ int main(int argc, char** argv) {
 #endif
                 share_note += " and the window sizes follow a fixed cost table, not the round times (STRATA_SPEC_FIXED=1)";
             }
+            // the adaptive tier moves experts between the card and the CPU by the timing of its copies, and STRATA_ADAPT_FETCH (on by default on a card
+            // of 16 GiB or less) admits experts to the card the same way: either gives text that differs from run to run.  Off unless the person set it
+            // (Qwen4-35B-A3B UD-Q4_K_XL, RTX 5070 Ti, 160 greedy tokens: three requests and two fresh starts gave one text only with both off, and different
+            // texts with the adaptive tier left on; docs/QWEN4_35B.md section 17).
+            if (std::getenv("STRATA_ADAPT_FETCH") == nullptr) {
+#if defined(_WIN32)
+                _putenv_s("STRATA_ADAPT_FETCH", "0");
+#else
+                setenv("STRATA_ADAPT_FETCH", "0", 0);
+#endif
+                share_note += " and expert fetching by timing is off (STRATA_ADAPT_FETCH=0)";
+            }
             std::fprintf(stderr, "strata: deterministic mode ON (--deterministic / STRATA_DETERMINISTIC=1): every missed expert is computed on the GPU "
                                  "(--pcie-frac 1 unless you give one) and %s, so the same prompt and settings give the same answer on every run. "
                                  "Measured on an NVIDIA card with an IQ3_S pack: decode about 3%% slower with the model mostly cached, none with a small expert cache; "
@@ -5194,6 +5207,12 @@ int main(int argc, char** argv) {
         o.pcie_frac = 0.0;
     }
 #endif
+    if (g_deterministic && !o.adapt_every_given && o.adapt_every != 0) {   // --deterministic: the adaptive tier's swaps follow timing, so it stays off (a --adapt-every you gave wins and is said below)
+        o.adapt_every = 0;
+        std::fprintf(stderr, "strata: deterministic mode: the adaptive expert tier is off (--adapt-every 0)\n");
+    } else if (g_deterministic && o.adapt_every > 0) {
+        std::fprintf(stderr, "strata: deterministic mode: --adapt-every %d is kept, so the experts on the card may change with timing and the answers may not repeat exactly\n", o.adapt_every);
+    }
     const bool pcie_given = o.pcie_frac >= 0.0;
     std::vector<int64_t> split_at;
     std::vector<int> split_devs;

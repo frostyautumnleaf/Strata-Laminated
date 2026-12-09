@@ -466,15 +466,24 @@ This fork also carries, for this path, `STRATA_KQ_MULTI` (CPU experts for severa
 
 ## 17. Repeatable answers on this path
 
-`--deterministic` / `STRATA_DETERMINISTIC=1` is read by the same `main()` that serves the GGUF files at the `q4_lite` shape,
-before the model is dispatched, so it applies here. By its code it does three things: every missed expert runs on the card
-(`--pcie-frac 1`), the prompt does not use CPU experts (`STRATA_PREFILL_CPU_SHARE=0`) and the draft window sizes follow a fixed
-cost table (`STRATA_SPEC_FIXED=1`). Details and the measurements (Qwen3.8-Flash-Next, RTX A6000) are in
-[DETERMINISTIC.md](DETERMINISTIC.md).
+`--deterministic` / `STRATA_DETERMINISTIC=1` is read by the same `main()` that serves the GGUF files at the `q4_lite` shape, before the model is
+dispatched, so it applies here. It takes every missed expert to the card (`--pcie-frac 1`), keeps CPU experts out of the prompt
+(`STRATA_PREFILL_CPU_SHARE=0`), fixes the draft window sizes (`STRATA_SPEC_FIXED=1`) and, in this fork since 2026-12-09, switches the adaptive expert
+tier off (`--adapt-every 0`) and sets `STRATA_ADAPT_FETCH=0`, each only where you gave no value yourself.
 
-- **An explicit `--pcie-frac` wins.** A run config that names one (for example `--pcie-frac 0.05`) keeps it, the engine prints
-  "deterministic mode: --pcie-frac 0.05 is kept ... the answers may not repeat exactly", and some experts still run on the CPU.
-  Remove the flag from the arguments of a run that must repeat.
-- It was **not measured on Qwen4** here: no run of two identical prompts was compared on the Unsloth files.
-- The pinned prompt GEMM (`STRATA_PF_PIN_GEMM=1`, this fork) makes a row's bits independent of how a prompt is chunked; it is a
-  separate switch and is not set by `--deterministic`.
+Measured on UD-Q4_K_XL, an RTX 5070 Ti (16 GiB), `--mmap-experts --ple-io direct`, temperature 0, a 3,980-token prompt and 160 generated tokens,
+three identical requests a server (the second and third resume 3,975 tokens from the prompt cache):
+
+| Setting | Result |
+| --- | --- |
+| `STRATA_DETERMINISTIC=1` alone (before this change) | the three texts differ |
+| plus `STRATA_ADAPT_FETCH=0` | the three texts the same once, different in two later starts |
+| plus `STRATA_PF_PIN_GEMM=1` | different, and the first text differed between starts too |
+| prompt cache off, adaptive tier on | different |
+| plus `--adapt-every 0` (what `--deterministic` now does) | the three texts the same in every start tried (4 starts); the text of two separate starts the same in one pair and different in another |
+
+- **Between starts the text can differ.** The expert cache is sized from the free VRAM when the engine starts (2,890 slots in one start, 2,918 in the next), so which experts sit on
+  the card changes with what else uses it. Within one running server the answers repeated, cold or resumed from the cache.
+- **An explicit `--pcie-frac` or `--adapt-every` wins** (the engine says so at start). A run config with `--pcie-frac 0.05` keeps CPU experts in play: remove it for a run that must repeat.
+- **What it costs:** the adaptive tier no longer learns the text, so the expert cache stays as the start filled it. Speed was not measured with it off here.
+- One prompt, 160 tokens, one card: this is a first check, not a guarantee. The pinned prompt GEMM (`STRATA_PF_PIN_GEMM=1`) is a separate switch and did not help.

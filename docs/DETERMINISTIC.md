@@ -48,6 +48,8 @@ of that run).
 
 ## Qwen4-35B-A3B (the `q4_lite` shape)
 
-The switch is read in the same program that serves Qwen4's Unsloth files, so it applies there. It was measured only on
-Qwen3.8-Flash-Next (above). On Qwen4 an explicit `--pcie-frac` in the run's arguments is kept (the engine says so at start), so
-a run that must repeat has to leave it out. More in [QWEN4_35B.md](QWEN4_35B.md#17-repeatable-answers-on-this-path).
+The switch is read in the same program that serves Qwen4's Unsloth files, so it applies there. In this fork it also turns the adaptive expert tier
+and `STRATA_ADAPT_FETCH` off, which the measurement on Qwen4 (RTX 5070 Ti, UD-Q4_K_XL) needed: without that three identical greedy requests gave three different
+texts. An explicit `--pcie-frac` or `--adapt-every` in the run's arguments is kept (the engine says so at start), so a run that must repeat has to leave them out.
+The expert cache is sized from the free VRAM at start, so two starts can still differ. Details and the table in
+[QWEN4_35B.md](QWEN4_35B.md#17-repeatable-answers-on-this-path).
