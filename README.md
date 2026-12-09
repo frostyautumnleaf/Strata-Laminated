@@ -33,6 +33,7 @@ Everything in upstream Strata up to its main of 2026-12-07 (7f7dda380, after 0.2
 | [Tools switched on mid-chat](#tools-switched-on-mid-chat) | A new tool is callable without changing the prompt's start | When the app asks |
 | [Live speed counters](#live-speed-counters) | Prompt and generation speeds while a reply streams, and in the log | Log: on. Stream: when the app asks |
 | [Faster small batches on Qwen3.6](#faster-small-batches-on-qwen36) | Tensor-core math for 2 to 8 tokens at a time, and a held kernel where a last wave would leave multiprocessors idle | On |
+| [Draft-layer files of any quant](#draft-layer-files-of-any-quant) | A Q4_K (or other) MTP file of your own is packed and used, 384 MiB less VRAM than the Q8_0 one | On, when you name the file or leave it beside the model |
 | [Expert fetching on a layer split](#expert-fetching-on-a-layer-split) | The PCIe share fills each stage's expert cache, as on one card | On where it is on for one card |
 | [Prompt router, two reductions](#prompt-router-two-reductions) | The prompt path picks each token's experts with two warp reductions | On, sm_80 and newer |
 | [Stop unsure drafts](#stop-unsure-drafts) | Skips drafts that are unlikely to be accepted | Off |
@@ -86,6 +87,12 @@ Qwen4's path.
 
 Measured on an RTX 5070 Ti with Qwen3.6-35B-A3B UD-Q2_K_XL: single products were 1.5 to 2.8 times as fast, and a
 1,011-token prompt read in small batches went from about 710 to 838 tok/s. [Qwen3.6 guide](docs/QWEN36.md#speed-and-exactness).
+
+### Draft-layer files of any quant
+
+Setup used only Unsloth's Q8_0 draft layer (built from a download). It now also packs an MTP GGUF of your own, of any quant the draft-layer tool takes: a Q4_K file is 498 MB on disk and
+841 MiB of VRAM against 881 MB and 1,225 MiB for the Q8_0 one, and accepted 67.5% of its drafts against 72.3% on an RTX 5070 Ti (26 requests each). How to name it, and the by-hand
+commands: [docs/QWEN4_35B.md](docs/QWEN4_35B.md#17-draft-layer-mtp-files-of-any-quant). Not measured on a split or on 3060s.
 
 ### Expert fetching on a layer split
 

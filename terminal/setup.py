@@ -12002,6 +12002,52 @@ def qwen4_gguf_mtp_rt(folder: Path) -> Path | None:
     return rt
 
 
+def qwen4_local_mtp_gguf(a, folder: Path) -> Path | None:
+    """The draft layer the person already has as a file: `--gguf-file mtp=PATH` (any quant: Q8_0, Q4_K, ...), or a `mtp-Qwen4-35B-A3B-*.gguf` in the model folder or its MTP/ folder
+    under another name than Unsloth's Q8_0 sidecar (that one is left to the BF16 route, as every earlier install did).  It is packed as it is (no download); None when there is none or
+    the one found is not a Qwen4-35B-A3B draft layer (a plain warning, and the BF16 route goes on)."""
+    cand = own_file_map(a).get("mtp")
+    if cand is None:
+        found = [p for d in (Path(folder), Path(folder) / "MTP") if d.is_dir()
+                 for p in sorted(d.glob(qwen4_family.MTP_LOCAL_GLOB)) if p.is_file() and p.name != qwen4_family.MTP_LOCAL_PINNED and not p.name.endswith(".part")]
+        cand = found[0] if found else None
+    if cand is None:
+        return None
+    why = qwen4_family.mtp_gguf_problem(cand)
+    if why:
+        warn(f"the draft-layer file is not used: {why}")
+        return None
+    return cand
+
+
+def qwen4_gguf_local_mtp_rt(folder: Path, gguf: Path) -> Path | None:
+    """The drafter from the person's own MTP GGUF (qwen4_local_mtp_gguf): tools/qwen4_mtp_rt.py packs it as it is (`--experts native`: a Q4_K file is 0.5 GB on the card, a Q8_0 one about 0.9 GB) into
+    <folder>/mtp-rt-<file stem>, and the draft vocabulary is put beside it.  An existing runtime made from this file is reused, one made from another file of that name is made again.  Any step that fails
+    gives one warning and None: MTP is off for this build, the install goes on (MTP is optional and never stops it)."""
+    rt = folder / qwen4_family.mtp_local_rt_name(gguf)
+    prepared_again(rt, "qwen4_mtp_rt")
+    if (rt / "dense.bin").is_file() and prepared_files.source_state(rt, gguf) == "changed":
+        shutil.rmtree(rt, ignore_errors=True)                                  # made from another file of this name: our own output folder, made again
+    if not (rt / "dense.bin").is_file():
+        tool = ROOT / qwen4_family.GGUF_MTP_FILE_TOOL
+        if not tool.is_file():
+            warn(f"the tool that prepares the draft layer ({qwen4_family.GGUF_MTP_FILE_TOOL}) is not in this Strata yet: MTP is off for this build")
+            return None
+        try:
+            say(f"  making the draft layer's runtime from {gguf.name} (your own file, nothing to download) ...")
+            run([sys.executable, str(tool), "--gguf", str(gguf), "--out", str(rt), "--experts", "native"])
+        except (SystemExit, subprocess.SubprocessError, OSError) as e:      # the optional drafter never stops an install
+            warn(f"the draft layer could not be prepared ({e}): MTP is off for this build")
+            shutil.rmtree(rt, ignore_errors=True)                           # what a stopped run left (our own output folder)
+            return None
+        if not (rt / "dense.bin").is_file():
+            warn("the draft layer's runtime was not written: MTP is off for this build")
+            return None
+        prepared_files.stamp(rt, "qwen4_mtp_rt", source=prepared_files.source_identity(gguf))
+    refresh_draft_vocab(rt)
+    return rt
+
+
 def qwen4_gguf_file_mtp_rt(folder: Path, build: str, shard1: Path) -> Path | None:
     """The drafter of a GSQ-RCO build (ISTA-DASLab's files): the MTP block blk.40 is inside shard 1 (Q4_K), so there is nothing to download: tools/qwen4_mtp_rt.py packs it as it is (`--experts native`, 576 MiB on
     the card) into <folder>/mtp-rt-blk40, and the draft vocabulary is put beside it (refresh_draft_vocab, as for every other draft layer).  An existing runtime is reused.  Any step that fails or whose tool this
@@ -12166,6 +12212,9 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     if mac_gguf:
         mtp_rt = qwen4_gguf_metal_mtp(a, prep, folder, own, trunk, [data / "models" / qwen4_family.FAMILY], defer_mtp) if mtp_mode != "off" else None
     else:
+        local_mtp = qwen4_local_mtp_gguf(a, folder) if mtp_mode != "off" and not qwen4_family.gguf_mtp_in_file(model) else None     # the person's own draft-layer file, any quant: nothing to fetch
+        if local_mtp is not None:
+            defer_mtp = False
         if defer_mtp and (rt_home / mtp_rt_name / "dense.bin").is_file():
             defer_mtp = False                                                       # the runtime is already here: nothing to fetch, it is used
         if defer_mtp:
@@ -12174,6 +12223,8 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
             mtp_rt = None
         elif qwen4_family.gguf_mtp_in_file(model):
             mtp_rt = qwen4_gguf_file_mtp_rt(rt_home, model, shard1)
+        elif local_mtp is not None:
+            mtp_rt = qwen4_gguf_local_mtp_rt(rt_home, local_mtp) or qwen4_gguf_mtp_rt(rt_home)       # (a runtime that could not be made: the BF16 route, as before)
         else:
             mtp_rt = qwen4_gguf_mtp_rt(rt_home)
     ok(f"MTP: {'on' if mtp_mode == 'on' else 'auto (the engine decides at start whether it pays here)'} ({mtp_rt.name})" if mtp_rt is not None else "MTP: off")

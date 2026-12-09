@@ -1235,6 +1235,60 @@ def gguf_mtp_in_file(build=None) -> bool:
     return bool(GGUF_QUANTS[_quant(build)].get("mtp_in_file"))
 
 
+MTP_LOCAL_GLOB = "mtp-Qwen4-35B-A3B-*.gguf"                    # a person's own MTP sidecar GGUF, any quant (Q8_0 is Unsloth's; Q4_K and others are smaller)
+MTP_LOCAL_PINNED = GGUF_FILES["mtp"][0]                       # the one Strata downloads; a file of this name beside the model is left to the BF16 route (what every earlier install did)
+
+
+def mtp_local_rt_name(path) -> str:
+    """The folder name of the draft-layer runtime made from a person's own MTP GGUF: `mtp-rt-<file stem>` (`mtp-rt-mtp-Qwen4-35B-A3B-Q4_K`), so two quants never share a folder."""
+    from pathlib import Path
+    return "mtp-rt-" + Path(str(path)).stem
+
+
+def find_mtp_rt(places, build=None):
+    """The draft-layer runtime folder of an install, in `places`: the build's own (`mtp-rt`, or `mtp-rt-blk40`) first, else one made from a person's own MTP GGUF (`mtp-rt-mtp-Qwen4-35B-A3B-<quant>`,
+    mtp_local_rt_name; the first by name), when it holds its dense.bin.  None when there is none."""
+    from pathlib import Path
+    dirs = [Path(d) for d in places]
+    own = [d / gguf_mtp_rt_name(build) for d in dirs]
+    for p in own:
+        if p.exists():
+            return p
+    for d in dirs:
+        try:
+            for p in sorted(d.glob("mtp-rt-" + Path(MTP_LOCAL_GLOB).stem)):
+                if (p / "dense.bin").is_file():
+                    return p
+        except OSError:
+            continue
+    return None
+
+
+def mtp_gguf_problem(path) -> str | None:
+    """Why this file is not a Qwen4-35B-A3B MTP sidecar the draft-layer tool can pack, in plain words, or None when it is one: a qwen4exp GGUF of this model's width with the
+    block `blk.<trunk>` (attention, hyper-connections, the shared expert and 256 routed experts) and its `nextn` tensors.  Any quant the tool packs natively is accepted (Q8_0, Q4_K, ...)."""
+    from pathlib import Path
+    try:
+        from tools.gguf_reader import GGUFFile
+        g = GGUFFile(Path(path))
+        meta = g.metadata
+        names = {t.name for t in (g.tensors.values() if isinstance(g.tensors, dict) else g.tensors)}
+    except Exception as e:                                      # noqa: BLE001 - an unreadable file is a problem to say, never a crash
+        return f"{Path(str(path)).name} cannot be read as a GGUF file ({e})"
+    if meta.get("general.architecture") != "qwen4exp":
+        return f"{Path(str(path)).name} is not a Qwen4 (qwen4exp) file"
+    try:
+        n_embd, n_expert = int(meta["qwen4exp.embedding_length"]), int(meta["qwen4exp.expert_count"])
+        trunk = int(meta["qwen4exp.block_count"]) - int(meta.get("qwen4exp.nextn_predict_layers", 1))
+    except (KeyError, TypeError, ValueError):
+        return f"{Path(str(path)).name} does not say its width and experts"
+    if (n_embd, n_expert) != (2048, 256):
+        return f"{Path(str(path)).name} is for another model ({n_embd} wide, {n_expert} experts), not Qwen4-35B-A3B"
+    need = [f"blk.{trunk}.{t}" for t in ("attn_q.weight", "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight", "nextn.eh_proj.weight", "nextn.hc_head_down.weight")]
+    miss = [n for n in need if n not in names]
+    return f"{Path(str(path)).name} has no draft layer (missing {miss[0]})" if miss else None
+
+
 def gguf_mtp_rt_name(build=None) -> str:
     """The folder name of this build's draft-layer runtime: `mtp-rt` (the BF16 route, every Unsloth build, what every earlier install wrote) or `mtp-rt-blk40` (a build whose draft layer is in its own file)."""
     return GGUF_MTP_RT_FILE if gguf_mtp_in_file(build) else GGUF_MTP_RT

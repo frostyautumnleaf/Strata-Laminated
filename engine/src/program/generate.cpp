@@ -3994,7 +3994,7 @@ int main(int argc, char** argv) {
             // the adaptive tier moves experts between the card and the CPU by the timing of its copies, and STRATA_ADAPT_FETCH (on by default on a card
             // of 16 GiB or less) admits experts to the card the same way: either gives text that differs from run to run.  Off unless the person set it
             // (Qwen4-35B-A3B UD-Q4_K_XL, RTX 5070 Ti, 160 greedy tokens: three requests and two fresh starts gave one text only with both off, and different
-            // texts with the adaptive tier left on; docs/QWEN4_35B.md section 17).
+            // texts with the adaptive tier left on; docs/QWEN4_35B.md section 18).
             if (std::getenv("STRATA_ADAPT_FETCH") == nullptr) {
 #if defined(_WIN32)
                 _putenv_s("STRATA_ADAPT_FETCH", "0");

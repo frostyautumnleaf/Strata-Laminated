@@ -52,4 +52,4 @@ The switch is read in the same program that serves Qwen4's Unsloth files, so it 
 and `STRATA_ADAPT_FETCH` off, which the measurement on Qwen4 (RTX 5070 Ti, UD-Q4_K_XL) needed: without that three identical greedy requests gave three different
 texts. `STRATA_ADAPT_FETCH` (on by default for a card of 13 GiB or less on sm_86 / sm_89, 16 GiB on sm_120) needs the adaptive tier, so `--deterministic` wins over it too (the engine says so at start). An explicit `--pcie-frac` or `--adapt-every` in the run's arguments is kept (the engine says so at start), so a run that must repeat has to leave them out.
 The expert cache is sized from the free VRAM at start, so two starts can still differ. Details and the table in
-[QWEN4_35B.md](QWEN4_35B.md#17-repeatable-answers-on-this-path).
+[QWEN4_35B.md](QWEN4_35B.md#18-repeatable-answers-on-this-path).

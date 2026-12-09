@@ -467,7 +467,37 @@ batching, an int8 prefill on AMD cards, Volta prompts). It does not apply to the
 This fork also carries, for this path, `STRATA_KQ_MULTI` (CPU experts for several tokens at once) and `STRATA_PF_PIN_GEMM`
 (the same bits whatever the chunk width); see the README.
 
-## 17. Repeatable answers on this path
+## 17. Draft-layer (MTP) files of any quant
+
+Unsloth publishes the draft layer as `mtp-Qwen4-35B-A3B-Q8_0.gguf` (2.0 GB); smaller quants of the same file, such as a Q4_K one (1.6 GB), work too. All of them are a qwen4exp
+GGUF with the block `blk.40` and its `nextn` tensors, and `tools/qwen4_mtp_rt.py` packs any of them as they are (`--experts native`: the routed experts keep their own quant, the dense
+tensors are written as Q8_0 / BF16 / F32). The engine reads the token embedding and the output head from the main model, so the runtime holds neither.
+
+By hand (what Autumn Natter can point its `qwen4_mtp` key at):
+
+```sh
+python terminal/tools/qwen4_mtp_rt.py --gguf mtp-Qwen4-35B-A3B-Q4_K.gguf --out mtp-rt-mtp-Qwen4-35B-A3B-Q4_K --experts native
+cp terminal/data/draft_vocab.bin mtp-rt-mtp-Qwen4-35B-A3B-Q4_K/
+```
+
+Set the run config's `qwen4_mtp` to that folder; the server adds `--mtp <folder> --spec 3 --spec-min-p 0.5`.
+
+In setup (`strata launch`, `setup.py`), an MTP file of your own is used instead of the download: name it with `--gguf-file mtp=PATH` (`strata scan` finds it by content), or leave a
+`mtp-Qwen4-35B-A3B-<quant>.gguf` in the model folder or its `MTP/` folder under another name than Unsloth's Q8_0 file (that one still takes the BF16 route, as before). The file is checked first
+(a Qwen4-35B-A3B draft layer or a plain warning), packed into `mtp-rt-<file name>` beside the model, reused until the file changes, and found again when an install is adopted.
+
+Measured on an RTX 5070 Ti (UD-Q4_K_XL, `--spec 3`, the bench's two runs, 26 requests each, temperature 0), the same converter on both files:
+
+| Draft-layer file | Runtime | VRAM the engine reports | Drafts accepted |
+| --- | ---: | ---: | ---: |
+| Q8_0 sidecar | 881 MB | 1,225 MiB | 622 of 860 (72.3%) |
+| Q4_K file | 498 MB | 841 MiB | 670 of 992 (67.5%) |
+
+The Q4_K layer saves 384 MiB of VRAM and accepts about 5 points fewer drafts. Decode speed was not separable from the run-to-run spread in two runs (short chat 66 and 81 tok/s, agent
+session 110 and 106 tok/s, Q4_K then Q8_0), so no speed claim is made. The runtime Natter made from the Q8_0 file here holds the token embedding and head as well (2.0 GB in all);
+the converter above leaves them out because the engine does not read them from it.
+
+## 18. Repeatable answers on this path
 
 `--deterministic` / `STRATA_DETERMINISTIC=1` is read by the same `main()` that serves the GGUF files at the `q4_lite` shape, before the model is
 dispatched, so it applies here. It takes every missed expert to the card (`--pcie-frac 1`), keeps CPU experts out of the prompt
