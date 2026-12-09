@@ -523,3 +523,26 @@ three identical requests a server (the second and third resume 3,975 tokens from
 - **An explicit `--pcie-frac` or `--adapt-every` wins** (the engine says so at start). A run config with `--pcie-frac 0.05` keeps CPU experts in play: remove it for a run that must repeat.
 - **What it costs:** the adaptive tier no longer learns the text, so the expert cache stays as the start filled it. Speed was not measured with it off here.
 - One prompt, 160 tokens, one card: this is a first check, not a guarantee. The pinned prompt GEMM (`STRATA_PF_PIN_GEMM=1`) is a separate switch and did not help.
+
+## 19. Unsloth UD-Q2_K_XL
+
+`UD-Q2_K_XL` is the smallest file in Unsloth's [Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) repository that Strata offers. It is listed after
+`UD-Q8_K_XL`, takes the same install steps as the other Unsloth files (`strata launch --family qwen4-35b-a3b --model UD-Q2_K_XL`, or the app's model list), and is never the default pick.
+
+| File | Size | sha256 (the Hub's LFS id) |
+| --- | ---: | --- |
+| `UD-Q2_K_XL/Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf` | 16.16 GB | `3f2281d1…ef0f75a` |
+| `UD-Q2_K_XL/Qwen4-35B-A3B-UD-Q2_K_XL-00002-of-00002.gguf` (the n-gram table) | 11.52 GB | the same file as UD-Q4_K_XL's second shard, so it is not downloaded twice |
+
+What the header holds (read with `tools/qwen4_intake.py --hf unsloth/Qwen4-35B-A3B-GGUF --dir UD-Q2_K_XL`, which reads only the file header over HTTP, at the pinned revision):
+
+- routed experts gate/up/down: IQ3_XXS/IQ3_XXS/IQ3_S in 24 layers, IQ3_XXS/IQ3_XXS/IQ4_XS in 16 layers, Q4_K in the one layer with dense experts;
+- dense tensors: Q8_0, Q5_K, Q4_K, Q6_K and IQ4_XS; the draft layer (`blk.40`) is inside the file.
+
+Despite the name, the experts are mostly 3-bit types. They are exactly the expert pairs UD-IQ3_XXS already uses, so the same kernels run them: the intake check says
+NVIDIA (CUDA), AMD (HIP) and Mac (Metal) hold every type, and Intel Arc (SYCL) lacks IQ3_XXS / IQ3_S experts, the same as for UD-IQ3_XXS.
+
+**Checked:** the file sizes and hashes come from the Hub; the type check is the header-only intake above; the trunk-view size in the table of
+`terminal/strata_control/qwen4_family.py` is the header's trunk tensors plus the header, and the same sum gives the measured views of UD-IQ3_XXS and UD-Q4_K_XL to the byte.
+**Not checked:** the model was not downloaded or run here, so there is no speed, quality (top-1 / KL) or VRAM number for it, and the pack size and the 15 GiB card floor are estimates
+taken from UD-IQ3_XXS. Run it once and report the numbers (see [COMMUNITY_BENCHMARKS.md](COMMUNITY_BENCHMARKS.md)).

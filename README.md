@@ -154,7 +154,7 @@ We recommend **ISTA-DASLab first**, then **Unsloth** and other providers, where 
 | **Strata Balanced** | 22.64 GB | 24 GiB graphics card |
 | **Strata Ultra** | 28.08 GB | 32 GiB graphics card |
 
-**Unsloth:** UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS.
+**Unsloth:** UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS, UD-Q2_K_XL (the smallest file), UD-Q5_K_XL, UD-Q6_K_XL, UD-Q8_K_XL.
 
 Every pack starts on a 6 GiB graphics card or a Mac with 16 GiB, and runs faster with more memory.
 

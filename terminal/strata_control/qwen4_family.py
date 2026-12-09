@@ -810,6 +810,7 @@ BUILD_ABOUT = {
     "UD-Q5_K_XL": "Unsloth's UD-Q5_K_XL GGUF of the model (community-supported); prepared for the engine at install",
     "UD-Q6_K_XL": "Unsloth's UD-Q6_K_XL GGUF of the model (community-supported); prepared for the engine at install",
     "UD-Q8_K_XL": "Unsloth's UD-Q8_K_XL GGUF of the model (community-supported); prepared for the engine at install",
+    "UD-Q2_K_XL": "Unsloth's UD-Q2_K_XL GGUF of the model (community-supported): the smallest Unsloth file, for 12 to 16 GB cards; prepared for the engine at install",
     "GSQ-RCO-IQ2_S": "ISTA-DASLab's GSQ-RCO IQ2_S GGUF of the model, 2.75 bits per weight (community-supported): the smallest, for 16 GB cards; has its own draft layer; prepared for the engine at install",
     "GSQ-RCO-IQ3_XXS": "ISTA-DASLab's GSQ-RCO IQ3_XXS GGUF of the model, 3.25 bits per weight (community-supported): the best quality of ISTA's small builds; has its own draft layer; prepared for the engine at install",
     "GSQ-RCO-IQ3_S": "ISTA-DASLab's GSQ-RCO IQ3_S GGUF of the model, 3.50 bits per weight (community-supported): the largest of ISTA's builds, for 24 GB cards or more; has its own draft layer; prepared for the engine at install",
@@ -823,11 +824,11 @@ BUILD_ABOUT = {
 #: ONE table.  The files: the model in two shards (shard 2 holds the PLE table, per_layer_token_embd 11.5 GB IQ4_NL, which the engine reads with --ple-gguf), the MTP sidecar
 #: MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf (setup builds the engine's rt file from it with tools/mtp_qwen4_rt.py) and mmproj-BF16.gguf for pictures.  Install runs tools/qwen4_split_gguf.py (it writes a
 #: 40-block trunk view, trunk40.gguf) and then iq_pack.  Engine argv: --native trunk40.gguf --native-dense-gguf trunk40.gguf --ple-gguf <shard 2>, plus --mtp <rt> --spec 4.
-GGUF_BUILDS = ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL", "GSQ-RCO-IQ2_S", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S")      # Unsloth's six quants, then (lane ISTA) ISTA-DASLab's three GSQ-RCO GGUFs: GSQ_BUILDS (owner 2026-12-04: "all quants able to be picked"; 0.2.27: "Q5, Q6, Q8 so people have a choice"); the first is the default pick
+GGUF_BUILDS = ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL", "UD-Q2_K_XL", "GSQ-RCO-IQ2_S", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S")      # Unsloth's seven quants (UD-Q2_K_XL appended after the six), then (lane ISTA) ISTA-DASLab's three GSQ-RCO GGUFs: GSQ_BUILDS (owner 2026-12-04: "all quants able to be picked"; 0.2.27: "Q5, Q6, Q8 so people have a choice"); the first is the default pick
 #: 0.1.76 (lane ISTA): ISTA-DASLab's GSQ-RCO GGUFs, appended after the six: their own repo, the PLE table of Unsloth's Q8_0 shard (same bytes as ISTA's ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf), the draft layer
 #: is the block blk.40 inside the file.  Offered on NVIDIA and AMD only (the engine types they hold: IQ1_S/IQ1_M gate/up, IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S gate/up and down) and only with an engine that has the
 #: kernels (ENGINE_FEATURE_MIN["gsq_rco"]).  The Control's default build, the order of the six and the default `--spec 3` are unchanged.
-GSQ_BUILDS = GGUF_BUILDS[6:]                                  # the three GSQ-RCO builds, appended after the six
+GSQ_BUILDS = GGUF_BUILDS[7:]                                  # the three GSQ-RCO builds, appended after the seven Unsloth ones
 GGUF_BUILD = "UD-Q4_K_XL"                                     # the default GGUF build (the old single name: every caller that names no quant means this one)
 GGUF_TITLE = "UD-Q4_K_XL (Unsloth GGUF)"
 ALL_BUILDS = BUILDS + GGUF_BUILDS
@@ -851,6 +852,12 @@ GGUF_QUANTS = {
                    "shard1": ("Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf", 30_450_999_392, "078773c03d4bbedf5461189204de507bb064c3b6e4cfab6b5b3a24a6d53e7b8d")},
     "UD-Q8_K_XL": {"title": "UD-Q8_K_XL (Unsloth GGUF)", "hint": "the highest quality Unsloth publishes", "top1": 0.9797, "kl": 0.0120, "vram_min_gib": 60.0, "extra_gb": 2.0, "trunk_view": 38_811_802_752, "pack": 3_629_897_138, "ple": "Q8_0",
                    "shard1": ("Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf", 40_530_169_952, "fd55f4db710a8b485d1cbc9fdf251e3e66291c23b97c7215cd97f327687fa9c7")},
+    # 0.2.28 (UD-Q2_K_XL, the smallest Unsloth file): the same file layout as UD-IQ3_XXS (shard 2 is the IQ4_NL table of the UD-Q4_K_XL folder, byte for byte).  Its name says 2-bit; the header says what it holds (qwen4_intake.py,
+    # header-only range reads at the pinned revision, 2026-12-09): routed experts IQ3_XXS/IQ3_XXS/IQ3_S in 24 layers, IQ3_XXS/IQ3_XXS/IQ4_XS in 16, Q4_K in the one dense-expert layer; dense tensors Q8_0, Q5_K, Q4_K, Q6_K, IQ4_XS.  Every one is a type the CUDA,
+    # HIP and Metal engines hold (the same expert pairs as UD-IQ3_XXS; SYCL lacks IQ3_XXS / IQ3_S experts, as for UD-IQ3_XXS).  trunk_view = the header's trunk tensors 15,663,739,392 B + 11,012,736 B of header (the same sum gives UD-IQ3_XXS's
+    # and UD-Q4_K_XL's measured views to the byte); pack and vram_min_gib are estimates from UD-IQ3_XXS (not installed or run here); top1 / kl are not measured.
+    "UD-Q2_K_XL": {"title": "UD-Q2_K_XL (Unsloth GGUF)", "hint": "the smallest Unsloth file, for 12 to 16 GB cards", "top1": None, "kl": None, "vram_min_gib": 15.0, "extra_gb": 2.0, "trunk_view": 15_674_752_128, "pack": 819_744_211, "ple": "IQ4_NL",
+                   "shard1": ("Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf", 16_161_538_144, "3f2281d1735242bfc7d44d28f151e54a3b3d963c2796b320a2621eca7ef0f75a")},
     # ISTA-DASLab's GSQ-RCO files (lane ISTA, 0.1.76; PR #8499's R9700 numbers: engine VRAM with all 10,240 experts 13.2 / 15.2 GiB without the drafter, +0.7 GiB with it).  Row keys the six UD rows do not have:
     #   repo / revision / remote  where shard 1 is (ISTA's repo, the file in its root); shard 2, the picture reader stay Unsloth's (same bytes: the Q8_0 table, mmproj-BF16)
     #   mtp_in_file               the draft layer is blk.40 of shard 1 (tools/qwen4_mtp_rt.py --experts native), no download; mtp_bytes is its runtime on the card (576 MiB)
