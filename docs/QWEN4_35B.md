@@ -497,6 +497,10 @@ The Q4_K layer saves 384 MiB of VRAM and accepts about 5 points fewer drafts. De
 session 110 and 106 tok/s, Q4_K then Q8_0), so no speed claim is made. The runtime Natter made from the Q8_0 file here holds the token embedding and head as well (2.0 GB in all);
 the converter above leaves them out because the engine does not read them from it.
 
+**Callers that use `tools/mtp_qwen4_rt.py` directly** (for example `--gguf FILE --out DIR`, as Natter does): since 2026-12-09 that tool no longer stops with "gate experts are 12, not Q8_0" on a
+draft layer whose experts are not Q8_0. With no `--experts` given it keeps the file's own expert type, the same runtime `tools/qwen4_mtp_rt.py --experts native` writes (checked byte for byte on
+Unsloth's `mtp-Qwen4-35B-A3B-Q4_K.gguf`: `experts.bin` 452,984,832 B of Q4_K, `dense.bin` 67,713,024 B). An explicit `--experts q4_0|iq4_nl|q8_0` still requantizes from a Q8_0 file only.
+
 ## 18. Repeatable answers on this path
 
 `--deterministic` / `STRATA_DETERMINISTIC=1` is read by the same `main()` that serves the GGUF files at the `q4_lite` shape, before the model is

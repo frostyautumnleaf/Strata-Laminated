@@ -64,5 +64,42 @@ class TestMtpQwen4Rt(unittest.TestCase):
         self.assertEqual(out.draft_vocab_k, 32768)
 
 
+class _FakeTensor:
+    def __init__(self, name, tensor_type):
+        self.name, self.tensor_type = name, tensor_type
+
+
+class TestNonQ8DraftLayer(unittest.TestCase):
+    """Unsloth's mtp-Qwen4-35B-A3B-Q4_K.gguf has Q4_K experts: `--gguf F --out D` (how Natter calls this tool) used to stop with "gate experts are 12, not Q8_0"."""
+
+    def _run(self, argv, expert_type):
+        from unittest import mock
+        tensors = [_FakeTensor("blk.40." + n + ".weight", expert_type) for n in ("ffn_gate_exps", "ffn_up_exps", "ffn_down_exps")]
+        reader = mock.Mock(tensors=tensors)
+        info = {"trunk": 40, "experts_bytes": 1, "experts_desc": "native Q4_K/Q4_K", "dense_bytes": 2, "dense_tensors": 3}
+        import qwen4_mtp_rt as native
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(m.gguf, "GGUFReader", return_value=reader), \
+                mock.patch.object(native, "build_mtp_rt", return_value=info) as build, mock.patch.object(sys, "argv", ["mtp_qwen4_rt.py", "--gguf", "x.gguf", "--out", d] + argv):
+            try:
+                code = m.main()
+            except BaseException as e:                   # the Q8_0 path needs a real file: it stops somewhere after the delegation check
+                code = e
+        return code, build
+
+    def test_q4_k_experts_are_kept_as_they_are_by_the_native_packer(self):
+        code, build = self._run([], int(m.Q.Q4_K))
+        self.assertEqual(code, 0)
+        self.assertEqual(build.call_args.kwargs["experts_fmt"], "native")
+
+    def test_q8_0_experts_keep_the_old_path(self):
+        code, build = self._run([], int(m.Q.Q8_0))
+        build.assert_not_called()
+        self.assertNotEqual(code, 0)
+
+    def test_an_explicit_format_is_not_overridden(self):
+        code, build = self._run(["--experts", "iq4_nl"], int(m.Q.Q4_K))
+        build.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

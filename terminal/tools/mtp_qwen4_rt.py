@@ -164,11 +164,24 @@ def main() -> int:
                     help="Optional frequency-sorted token ID file (.bin int32 or whitespace text) for --draft-vocab-k")
     ap.add_argument("--halo-mall", action="store_true",
                     help="Strix Halo MALL preset (--strip-unused-embd --experts iq4_nl --draft-vocab-k 32768)")
-    a = resolve_mall_options(ap.parse_args())
+    a = ap.parse_args()
+    asked_experts = a.experts                      # None = the person did not choose a format
+    a = resolve_mall_options(a)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     r = gguf.GGUFReader(a.gguf)
     T = {t.name: t for t in r.tensors}
+    # A draft layer that is not Q8_0 (Unsloth's mtp-Qwen4-35B-A3B-Q4_K.gguf: Q4_K experts) is not turned into Q8_0 or requantized: the experts are
+    # kept as the file has them, which is what tools/qwen4_mtp_rt.py --experts native writes (the engine reads Q4_K / Q5_K / Q6_K draft experts as they are).
+    # Callers that only know this tool (Natter's `--gguf FILE --out DIR`) get a working runtime instead of "gate experts are 12, not Q8_0".
+    exp_types = {int(T[n].tensor_type) for n in ("blk.40.ffn_gate_exps.weight", "blk.40.ffn_up_exps.weight", "blk.40.ffn_down_exps.weight") if n in T}
+    if exp_types and exp_types != {int(Q.Q8_0)} and asked_experts is None and not a.halo_mall:
+        import qwen4_mtp_rt as NATIVE
+        names = ", ".join(sorted(Q(t).name for t in exp_types))
+        print(f"mtp_qwen4_rt: the draft experts of {Path(a.gguf).name} are {names}, not Q8_0: they are kept as they are (qwen4_mtp_rt.py --experts native)", file=sys.stderr)
+        info = NATIVE.build_mtp_rt(Path(a.gguf), out, experts_fmt="native")
+        print(f"wrote {out}: blk.{info['trunk']} -> experts.bin {info['experts_bytes']} B [{info['experts_desc']}], dense.bin {info['dense_bytes']} B ({info['dense_tensors']} tensors)")
+        return 0
 
     def vals(name: str) -> np.ndarray:
         t = T[name]
@@ -265,7 +278,7 @@ def main() -> int:
     gt, ut, dt = T["blk.40.ffn_gate_exps.weight"], T["blk.40.ffn_up_exps.weight"], T["blk.40.ffn_down_exps.weight"]
     for t, name in ((gt, "gate"), (ut, "up"), (dt, "down")):
         if int(t.tensor_type) != int(Q.Q8_0):
-            raise SystemExit(f"{name} experts are {t.tensor_type}, not Q8_0")
+            raise SystemExit(f"{name} experts are {Q(int(t.tensor_type)).name}, not Q8_0: --experts {a.experts} requantizes from Q8_0 only (leave --experts off to keep the file's own expert type)")
     ne = int(gt.shape[2])
     h, ff = int(gt.shape[0]), int(gt.shape[1])
     q8_gu_row = (h // 32) * 34
