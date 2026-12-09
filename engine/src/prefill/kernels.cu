@@ -7,6 +7,7 @@
 #include "strata/kernels/kv_fp8.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/router_top10.hpp"
+#include "strata/kernels/order_key.cuh"
 #include "strata/core/emulate.hpp"
 #include "strata/core/per_device_flag.hpp"
 #include "strata/core/nv8211.hpp"
@@ -19,6 +20,7 @@
 
 #include <algorithm>
 #include <cfloat>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -2721,6 +2723,21 @@ static bool gdn_norm_warp_ok() {
 #endif
 
 // ---------------------------------------------------------------- MoE
+// A lane's largest value and its slot, the lower slot of equals (constant indices: the slots stay in registers).
+template <int N> __device__ __forceinline__ void lane_best(const float (&v)[N], float& best, int& at) {
+    best = v[0];
+    at = 0;
+#pragma unroll
+    for (int i = 1; i < N; ++i)
+        if (v[i] > best) {
+            best = v[i];
+            at = i;
+        }
+}
+// A warp a token.  Each pick takes the largest probability, the lower expert of equals.  From sm_80 (Lamina 7daddf8b4): the
+// lanes' bests through two integer reductions (their order keys order alike: the probabilities hold no NaN and no -0), then the
+// winning lane clears its slot and rescans, which keeps every lane's probabilities in registers; older cards keep the
+// ten-shuffle argmax.  The ids and weights are the same either way (route_parity).
 template <int REG>
 __global__ void route_kernel(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ wout,
                              int64_t T) {
@@ -2743,6 +2760,25 @@ __global__ void route_kernel(const float* __restrict__ logits, int32_t* __restri
     for (int i = 0; i < REG; ++i) { v[i] *= rcp; if (isnan(v[i])) v[i] = -FLT_MAX; }
     float selected = 0.0f, selected_sum = 0.0f;
     int sel_id = 0;
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+    float lbest;
+    int li;
+    lane_best(v, lbest, li);
+#pragma unroll
+    for (int rank = 0; rank < KU; ++rank) {
+        const unsigned mine = strata::kernels::order_key(lbest);
+        const unsigned top = __reduce_max_sync(0xffffffffu, mine);
+        const int ex = __reduce_min_sync(0xffffffffu, mine == top ? lane + li * 32 : INT_MAX);
+        const float best = strata::kernels::order_key_float(top);
+        if ((ex & 31) == lane) {
+#pragma unroll
+            for (int i = 0; i < REG; ++i) if (i == li) v[i] = -INFINITY;
+            lane_best(v, lbest, li);
+            selected_sum += best;
+        }
+        if (rank == lane) { selected = best; sel_id = ex; }
+    }
+#else
 #pragma unroll
     for (int rank = 0; rank < KU; ++rank) {
         float best = v[0];
@@ -2764,6 +2800,7 @@ __global__ void route_kernel(const float* __restrict__ logits, int32_t* __restri
         }
         if (rank == lane) { selected = best; sel_id = ex; }
     }
+#endif
     selected_sum = fmaxf(warp_sum(selected_sum), 6.103515625e-5f);
     if (lane < KU) {
         ids[t * KU + lane] = sel_id;

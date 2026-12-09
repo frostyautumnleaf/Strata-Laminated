@@ -952,6 +952,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     # the hyper-connection read's fused up projection + mix (gr_upmix, STRATA_HC_UPMIX) against cuBLAS + gr_mix_r,
     # bitwise where cuBLAS sums K in the same order, else within FP32 rounding and as close to FP64 (GPU, synthetic,
     # no model; --bench adds timings)
+    add_executable(route_parity src/prefill/route_parity.cpp)
+    target_include_directories(route_parity PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(route_parity PRIVATE strata_prefill ${_strata_gpu_runtime_target})
+    add_test(NAME route_parity COMMAND route_parity)
+    set_tests_properties(route_parity PROPERTIES SKIP_RETURN_CODE 77)
     add_executable(gr_upmix_parity src/prefill/gr_upmix_parity.cu)
     target_link_libraries(gr_upmix_parity PRIVATE strata_prefill )
     add_test(NAME gr_upmix_parity COMMAND gr_upmix_parity)

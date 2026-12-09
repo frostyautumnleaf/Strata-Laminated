@@ -451,6 +451,13 @@ loop no longer loses a STOP sent right after a GEN line (#8275) and a conversati
 the process (#7648). Upstream reverted its root-checkpoint split (#7919) for 0.1.76 because it cost 16 to 38 percent of 4K prompt speed where a model spills.
 None of this was run on a model here.
 
+From Lamina (2026-12-09 sync): the prompt router picks experts with two warp reductions (sm_80 and newer; see the README). Not ported, with the
+reason: Lamina's `3b19d07c4` (hyper-connection down read for 8 tokens in one launch) and `d81b4d707` (one launch a window for the FP16 K/V append) change
+kernels Strata has rebuilt on its own and run inside captured graphs; `b0b427624` (dispatch chains) is host-side, about 0.02 ms a dispatch by Lamina's
+numbers, on Strata's far longer dispatch code with no synthetic test; the draft-layer cell fix (`3c08efdda`) concerns cells that Strata's draft layer
+restores or floors itself. Basalt's Qwen4 work runs in its own engine (`qwen4exp/serve`, its tiers and attention kernels); its CPU commits since the
+last sync are for its STQ and i-quant types, not the Q4_K / Q5_K / Q6_K experts of the Unsloth files.
+
 The Strata packs of the `strata-q4-lite` engine (the `.strata` builds) have their own, separate work in 0.2.28 (pictures,
 batching, an int8 prefill on AMD cards, Volta prompts). It does not apply to these files. See the settings page for every switch.
 

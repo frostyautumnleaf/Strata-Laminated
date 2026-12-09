@@ -33,6 +33,7 @@ Everything in upstream Strata up to its main of 2026-12-07 (7f7dda380, after 0.2
 | [Tools switched on mid-chat](#tools-switched-on-mid-chat) | A new tool is callable without changing the prompt's start | When the app asks |
 | [Live speed counters](#live-speed-counters) | Prompt and generation speeds while a reply streams, and in the log | Log: on. Stream: when the app asks |
 | [Faster small batches on Qwen3.6](#faster-small-batches-on-qwen36) | Tensor-core math for 2 to 8 tokens at a time, and a held kernel where a last wave would leave multiprocessors idle | On |
+| [Prompt router, two reductions](#prompt-router-two-reductions) | The prompt path picks each token's experts with two warp reductions | On, sm_80 and newer |
 | [Stop unsure drafts](#stop-unsure-drafts) | Skips drafts that are unlikely to be accepted | Off |
 | [CPU expert math](#cpu-expert-math) | Several tokens share one read of an expert | On, AVX2 without AVX-512 |
 | [Steadier prompt math](#steadier-prompt-math) | The same bits however a prompt is split | Off |
@@ -84,6 +85,14 @@ Qwen4's path.
 
 Measured on an RTX 5070 Ti with Qwen3.6-35B-A3B UD-Q2_K_XL: single products were 1.5 to 2.8 times as fast, and a
 1,011-token prompt read in small batches went from about 710 to 838 tok/s. [Qwen3.6 guide](docs/QWEN36.md#speed-and-exactness).
+
+### Prompt router, two reductions
+
+Ported from [Lamina](https://github.com/eddoursul/Lamina) 7daddf8b4, for NVIDIA cards of compute capability 8.0 and newer (the RTX 30 series and up).
+The prompt path's router now keeps each lane's best probability and finds each pick with two integer warp reductions, where it ran a
+ten-step shuffle search for every pick. It picks the same experts with the same weights: the new `route_parity` test, against a host reference at
+the compiled shape's 256 experts and 8 picks, passes (RTX 5070 Ti, sm_120); older cards keep the shuffle code. The speed was not measured here, and
+Lamina's message gives no number for it. Qwen4 and Qwen3.6 use it for every prompt chunk.
 
 ### Stop unsure drafts
 
