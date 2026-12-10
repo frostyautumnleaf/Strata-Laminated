@@ -3380,6 +3380,7 @@ class Vision:
         # first picture and stops after elastic_idle_s without one; while it runs, the engine's expert cache keeps
         # elastic_mib of VRAM free for it (Service._vision_up / _vision_idle_down)
         self.max_tokens = self.token_limit(cfg)
+        self.cache_max = self.cache_limit(cfg)
         self.elastic = cfg.get("elastic") is True
         self.elastic_mib = self.elastic_ask_mib(cfg, self.max_tokens)
         self.elastic_idle_s = float(cfg.get("elastic_idle_s") or 120)
@@ -3403,6 +3404,20 @@ class Vision:
         if cfg.get("elastic_mib"):
             return int(cfg["elastic_mib"])
         return max(2048, math.ceil(reader_room.reader_needs_mib(max_tokens)))
+
+    #: How many encoded pictures are kept (an LRU of embedding files).  A conversation sends all its pictures with every turn, so with several conversations
+    #: whose pictures together are more than this, every request finds its older pictures gone and encodes them again (about 0.3 s each) while the engine
+    #: waits: 2 chats of 60 screenshots made every request wait 20 s before the engine saw it (the limit was 64).  The vision section's "cache_max" sets it
+    #: (each file is about 8 MB for a 1,024 token picture, so the default 1,024 is at most about 8 GB of temporary files, normally far less: only pictures that were sent are there).
+    DEFAULT_CACHE_MAX = 1024
+
+    @staticmethod
+    def cache_limit(cfg: dict) -> int:
+        """The most encoded pictures kept: the vision section's cache_max, else DEFAULT_CACHE_MAX; never less than 1."""
+        try:
+            return max(1, int(cfg.get("cache_max") or Vision.DEFAULT_CACHE_MAX))
+        except (TypeError, ValueError):
+            return Vision.DEFAULT_CACHE_MAX
 
     @staticmethod
     def token_limit(cfg: dict) -> int:
@@ -3843,7 +3858,7 @@ class Vision:
             if not self.cache_batches:
                 held = {str(p) for p in keep} | {str(out)}
                 for old in list(self.cache):                           # oldest first, but never one still in use
-                    if len(self.cache) <= 64:
+                    if len(self.cache) <= self.cache_max:
                         break
                     if str(self.cache[old][0]) not in held:
                         self.cache.pop(old)[0].unlink(missing_ok=True)
