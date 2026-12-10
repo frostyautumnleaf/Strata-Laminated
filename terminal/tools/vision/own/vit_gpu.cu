@@ -397,6 +397,148 @@ __global__ void __launch_bounds__(128) k_attn_fa_gfx11(const uint16_t* __restric
 }
 #endif
 
+#if !defined(STRATA_VIT_HIP)
+// The fused attention for NVIDIA cards of compute capability 8.0 and up (STRATA_VIT_FA, on by default; =0 turns it off): S = Q K^T, the softmax and O = P V for a chunk of
+// queries and every head in one launch, flash-attention style, with the tensor cores' mma.sync.m16n8k16 (F16 in, float32 accumulate).  One block = 4 warps = 64 queries of one
+// head; each warp owns 16 queries and walks the keys in tiles of 64.  The scores are float32 and never rounded to 16 bits (the three-launch path stores them as F16), the online
+// softmax is float32 (running row maximum and sum, exp2f with log2(e) folded in), P is rounded to F16 for the value product and kept in registers (the score accumulators are the
+// value product's A fragments), O accumulates in float32 and leaves as O / row sum.  K and V tiles go through shared memory (ldmatrix; V with .trans), no atomics and a fixed key
+// order: the result is the same on every run.  q is already scaled by 1 / sqrt(head size) (k_qkv_rope).  The head size is padded with zeros to NT * 16 (72 -> 80).
+constexpr int kFaCQ = 64, kFaCKeys = 64;
+__device__ __forceinline__ void fa_mma(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
+}
+template <bool TRANS>
+__device__ __forceinline__ void fa_ldmatrix4(uint32_t (&r)[4], const void* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint32_t a = (uint32_t) __cvta_generic_to_shared(p);
+    if (TRANS) asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+    else       asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+#endif
+}
+__device__ __forceinline__ uint32_t fa_pack2(float lo, float hi) {
+    const __half2 h = __floats2half2_rn(lo, hi);
+    return *reinterpret_cast<const uint32_t*>(&h);
+}
+template <int NT>
+__global__ void __launch_bounds__(128) k_attn_fa_mma(const uint16_t* __restrict__ q, const uint16_t* __restrict__ k, const uint16_t* __restrict__ v, float* __restrict__ ctx,
+                                                     int N, int q0, int qc, int D, int hd) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int DP = NT * 16, SKP = DP + 8, NO = DP / 8, CH = DP / 8;      // padded head size; shared row (16-byte aligned, shifts the banks); n8 tiles over the head; 16-byte chunks per row
+    constexpr float kLog2e = 1.4426950408889634f;
+    __shared__ __align__(16) uint16_t sK[kFaCKeys][SKP];
+    __shared__ __align__(16) uint16_t sV[kFaCKeys][SKP];
+    const int h = blockIdx.y, warp = threadIdx.x >> 5, lane = threadIdx.x & 31, gid = lane >> 2, tg = lane & 3;
+    const int qw = q0 + blockIdx.x * kFaCQ + warp * 16;           // this warp's first query
+    const int qend = q0 + qc;
+    const size_t hoff = (size_t) h * hd;
+    // the warp's Q as NT A fragments: rows gid and gid + 8, columns 16 * s + 2 * tg (+ 8)
+    uint32_t qa[NT][4];
+    for (int s = 0; s < NT; ++s)
+        for (int r = 0; r < 4; ++r) {
+            const int row = qw + gid + ((r & 1) ? 8 : 0), d = s * 16 + tg * 2 + ((r & 2) ? 8 : 0);
+            uint32_t x = 0;
+            if (row < qend && d < hd) x = *(const uint32_t*) (q + (size_t) row * D + hoff + d);
+            qa[s][r] = x;
+        }
+    float o[NO][4];
+    for (int t = 0; t < NO; ++t) o[t][0] = o[t][1] = o[t][2] = o[t][3] = 0.0f;
+    float mrow[2] = {-INFINITY, -INFINITY}, lrow[2] = {0.0f, 0.0f};      // rows gid and gid + 8; the maximum in log2 units; the sum is this thread's share of the row
+    for (int k0 = 0; k0 < N; k0 += kFaCKeys) {
+        __syncthreads();                                              // the previous tile is used up
+        for (int i = threadIdx.x; i < kFaCKeys * CH; i += blockDim.x) {
+            const int key = i / CH, d = (i % CH) * 8, kk = k0 + key;
+            uint4 kx = make_uint4(0, 0, 0, 0), vx = make_uint4(0, 0, 0, 0);
+            if (kk < N && d < hd) {
+                const size_t g = (size_t) kk * D + hoff + d;
+                kx = *(const uint4*) (k + g);
+                vx = *(const uint4*) (v + g);
+            }
+            *(uint4*) &sK[key][d] = kx;
+            *(uint4*) &sV[key][d] = vx;
+        }
+        __syncthreads();
+        // the scores of the warp's 16 queries against the tile's 64 keys: 8 n8 tiles, accumulated over the head in k16 steps
+        float sc[kFaCKeys / 8][4];
+        for (int j = 0; j < kFaCKeys / 8; ++j) sc[j][0] = sc[j][1] = sc[j][2] = sc[j][3] = 0.0f;
+        for (int s = 0; s < NT; ++s)
+            for (int jp = 0; jp < kFaCKeys / 16; ++jp) {
+                uint32_t b[4];
+                const int mat = lane >> 3, r = lane & 7;
+                fa_ldmatrix4<false>(b, &sK[jp * 16 + (mat >> 1) * 8 + r][s * 16 + (mat & 1) * 8]);
+                fa_mma(sc[2 * jp], qa[s], b[0], b[1]);
+                fa_mma(sc[2 * jp + 1], qa[s], b[2], b[3]);
+            }
+        // online softmax: this thread holds keys 8 * j + 2 * tg (+ 1) of rows gid (c0, c1) and gid + 8 (c2, c3); the row's other keys are in the quad
+        float mx[2] = {-INFINITY, -INFINITY};
+        for (int j = 0; j < kFaCKeys / 8; ++j) {
+            const int kb = k0 + j * 8 + tg * 2;
+            for (int e = 0; e < 4; ++e) {
+                const bool valid = kb + (e & 1) < N;
+                sc[j][e] = valid ? sc[j][e] * kLog2e : -INFINITY;
+                mx[e >> 1] = fmaxf(mx[e >> 1], sc[j][e]);
+            }
+        }
+        float corr[2];
+        for (int r = 0; r < 2; ++r) {
+            mx[r] = fmaxf(mx[r], __shfl_xor_sync(0xffffffffu, mx[r], 1));
+            mx[r] = fmaxf(mx[r], __shfl_xor_sync(0xffffffffu, mx[r], 2));
+            const float mnew = fmaxf(mrow[r], mx[r]);
+            corr[r] = exp2f(mrow[r] - mnew);
+            mrow[r] = mnew;
+            lrow[r] *= corr[r];
+        }
+        for (int j = 0; j < kFaCKeys / 8; ++j)
+            for (int e = 0; e < 4; ++e) {
+                const float pr = exp2f(sc[j][e] - mrow[e >> 1]);
+                sc[j][e] = pr;
+                lrow[e >> 1] += pr;
+            }
+        for (int t = 0; t < NO; ++t) { o[t][0] *= corr[0]; o[t][1] *= corr[0]; o[t][2] *= corr[1]; o[t][3] *= corr[1]; }
+        // O += P V: A = P (the score accumulators of two n8 tiles = one k16 step over the keys), B = V (ldmatrix.trans: k = key, n = head dimension)
+        for (int kc = 0; kc < kFaCKeys / 16; ++kc) {
+            uint32_t pa[4];
+            pa[0] = fa_pack2(sc[2 * kc][0], sc[2 * kc][1]);
+            pa[1] = fa_pack2(sc[2 * kc][2], sc[2 * kc][3]);
+            pa[2] = fa_pack2(sc[2 * kc + 1][0], sc[2 * kc + 1][1]);
+            pa[3] = fa_pack2(sc[2 * kc + 1][2], sc[2 * kc + 1][3]);
+            for (int np = 0; np < NO / 2; ++np) {
+                uint32_t b[4];
+                const int mat = lane >> 3, r = lane & 7;
+                fa_ldmatrix4<true>(b, &sV[kc * 16 + (mat & 1) * 8 + r][np * 16 + (mat >> 1) * 8]);
+                fa_mma(o[2 * np], pa, b[0], b[1]);
+                fa_mma(o[2 * np + 1], pa, b[2], b[3]);
+            }
+        }
+    }
+    for (int r = 0; r < 2; ++r) {
+        lrow[r] += __shfl_xor_sync(0xffffffffu, lrow[r], 1);
+        lrow[r] += __shfl_xor_sync(0xffffffffu, lrow[r], 2);
+    }
+    // O / row sum to the context rows (float32): o[t] = rows gid / gid + 8, head dimensions 8 * t + 2 * tg (+ 1)
+    for (int r = 0; r < 2; ++r) {
+        const int qi = qw + gid + r * 8;
+        if (qi >= qend) continue;
+        const float inv = 1.0f / lrow[r];
+        float* out = ctx + (size_t) qi * D + hoff;
+        for (int t = 0; t < NO; ++t) {
+            const int d = t * 8 + tg * 2;
+            if (d < hd) {
+                out[d] = o[t][r * 2] * inv;
+                out[d + 1] = o[t][r * 2 + 1] * inv;
+            }
+        }
+    }
+#else
+    (void) q; (void) k; (void) v; (void) ctx; (void) N; (void) q0; (void) qc; (void) D; (void) hd;
+#endif
+}
+#endif
+
 // x[r] += y[r] + bias
 __global__ void k_add_bias_res(float* __restrict__ x, const float* __restrict__ y, const float* __restrict__ bias, int D) {
     const size_t base = (size_t) blockIdx.x * D;
@@ -654,6 +796,10 @@ struct VitGpuImpl {
     double fa_longest_ms = 0.0;
     uint16_t *d_y16 = nullptr, *d_pv16 = nullptr;     // the 16-bit results (sized with the work buffers when the switch is on)
     size_t y16_elems = 0, pv16_elems = 0;
+#else
+    // STRATA_VIT_FA (CUDA, on by default from compute capability 8.0, =0 turns it off): the fused attention k_attn_fa_mma below instead of the score product, the softmax
+    // and the value product as three launches over a score matrix.
+    bool fa = false;
 #endif
 
     // C = alpha * op(A) * op(B), batched, column-major as the BLAS wants it
@@ -950,6 +1096,16 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
     }
 #endif
     m.bf16_mode = vit_gpu_bf16_mode(std::getenv("STRATA_VIT_BF16_AS_F16"), m.bf16_mode);
+#if !defined(STRATA_VIT_HIP)
+    {   // the fused attention (k_attn_fa_mma): compute capability 8.0 and up, a head size the kernel's tiles hold (a multiple of 8, at most 96); STRATA_VIT_FA=0 turns it off
+        cudaDeviceProp p;
+        bool want = false;
+        if (cudaGetDeviceProperties(&p, device) == cudaSuccess) want = p.major >= 8 && g.head_dim <= 96 && g.head_dim % 8 == 0;
+        (void) cudaGetLastError();
+        if (const char* e = std::getenv("STRATA_VIT_FA")) want = want && std::atoi(e) != 0;
+        m.fa = want;
+    }
+#endif
     if (const char* e = std::getenv("STRATA_VIT_Q8_EXPAND")) m.q8_expand = std::atoi(e) != 0;
     m.trace = std::getenv("STRATA_TRACE") != nullptr;
     {
@@ -1125,6 +1281,21 @@ bool VitGpu::encode(const PreparedImage& img, std::vector<float>& rows, int& nx,
         int QC = (int) std::max<size_t>(1, std::min<size_t>((size_t) N, m.sp_elems / ((size_t) H * Np)));
         const int qa = m.align_for((size_t) N);
         if (qa > 1 && QC < N && QC >= qa) QC -= QC % qa;
+#if !defined(STRATA_VIT_HIP)
+        if (m.fa) {      // the fused attention: every head, all the queries, one launch (no score matrix)
+            const int NT = (HD + 15) / 16;
+            const dim3 grid((unsigned) ((N + kFaCQ - 1) / kFaCQ), (unsigned) H);
+            switch (NT) {
+                case 1: k_attn_fa_mma<1><<<grid, 128>>>(m.d_q16, m.d_k16, m.d_v16, m.d_ctx, N, 0, N, D, HD); break;
+                case 2: k_attn_fa_mma<2><<<grid, 128>>>(m.d_q16, m.d_k16, m.d_v16, m.d_ctx, N, 0, N, D, HD); break;
+                case 3: k_attn_fa_mma<3><<<grid, 128>>>(m.d_q16, m.d_k16, m.d_v16, m.d_ctx, N, 0, N, D, HD); break;
+                case 4: k_attn_fa_mma<4><<<grid, 128>>>(m.d_q16, m.d_k16, m.d_v16, m.d_ctx, N, 0, N, D, HD); break;
+                case 5: k_attn_fa_mma<5><<<grid, 128>>>(m.d_q16, m.d_k16, m.d_v16, m.d_ctx, N, 0, N, D, HD); break;
+                default: k_attn_fa_mma<6><<<grid, 128>>>(m.d_q16, m.d_k16, m.d_v16, m.d_ctx, N, 0, N, D, HD); break;
+            }
+            if (!sync_err("the fused attention")) return false;
+        } else
+#endif
 #if defined(STRATA_VIT_HIP)
         if (m.fa) {      // the fused attention, in launches of at most fa_units query x key x head triples (multiples of 64 queries)
             long long qf = std::max<long long>(kFaQ, m.fa_units / ((long long) N * H));

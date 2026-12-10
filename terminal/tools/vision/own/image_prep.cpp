@@ -2,6 +2,7 @@
 //
 // smart_resize, resize_bicubic and resize_pad_ceil are in image_resize.cpp.
 #include "image_prep.h"
+#include "par_rows.h"
 
 #include <algorithm>
 #include <cmath>
@@ -45,12 +46,27 @@ Size2 prepared_size(int w, int h, const VitGeometry& g, int min_tokens, int max_
     return smart_resize(w, h, g.align(), min_px, max_px);
 }
 
-// (v / 255 - mean) / std per channel, planar CHW float32
+// (v / 255 - mean) / std per channel, planar CHW float32.  The 256 values of each channel are worked out once, with the same expression, so every float is the one
+// the per-pixel formula gives; rows run on several threads.
 static void normalise(const ImageU8& r, const VitGeometry& g, std::vector<float>& chw) {
     const size_t n = (size_t) r.w * r.h;
     chw.resize(3 * n);
-    for (size_t i = 0; i < n; ++i)
-        for (int c = 0; c < 3; ++c) chw[c * n + i] = ((float) r.rgb[i * 3 + c] / 255.0f - g.mean[c]) / g.stdv[c];
+    float lut[3][256];
+    for (int c = 0; c < 3; ++c)
+        for (int v = 0; v < 256; ++v) lut[c][v] = ((float) v / 255.0f - g.mean[c]) / g.stdv[c];
+    par_rows(r.h, (int64_t) n, [&](int y0, int y1) {
+        for (int y = y0; y < y1; ++y) {
+            const uint8_t* px = &r.rgb[(size_t) y * r.w * 3];
+            float* d0 = &chw[(size_t) y * r.w];
+            float* d1 = d0 + n;
+            float* d2 = d1 + n;
+            for (int x = 0; x < r.w; ++x) {
+                d0[x] = lut[0][px[3 * x]];
+                d1[x] = lut[1][px[3 * x + 1]];
+                d2[x] = lut[2][px[3 * x + 2]];
+            }
+        }
+    });
 }
 
 bool prepare_frames(const ImageU8& a, const ImageU8* b, const VitGeometry& g, PreparedImage& out, std::string& err) {
@@ -79,10 +95,7 @@ bool prepare_image(const ImageU8& src, const VitGeometry& g, int min_tokens, int
     resize_pad_ceil(src, r, t);
     out.w = t.w;
     out.h = t.h;
-    const size_t n = (size_t) t.w * t.h;
-    out.chw.resize(3 * n);
-    for (size_t i = 0; i < n; ++i)
-        for (int c = 0; c < 3; ++c) out.chw[c * n + i] = ((float) r.rgb[i * 3 + c] / 255.0f - g.mean[c]) / g.stdv[c];
+    normalise(r, g, out.chw);
     if (resized) *resized = std::move(r);
     return true;
 }

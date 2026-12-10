@@ -8,6 +8,7 @@
 // Compile this file without float contraction (-ffp-contract=off): the filter weights are double expressions whose last bit
 // can decide a fixed-point rounding.  (x86-64 builds without -mfma are fine as they are.)
 #include "image_prep.h"
+#include "par_rows.h"
 
 #include <algorithm>
 #include <cmath>
@@ -101,7 +102,8 @@ inline uint8_t clip_fixed(int64_t acc) {
 // one pass along x: src (w x h) -> dst (out_w x h)
 void pass_x(const uint8_t* src, int w, int h, uint8_t* dst, int out_w) {
     const Taps t = make_taps(w, out_w);
-    for (int y = 0; y < h; ++y) {
+    par_rows(h, (int64_t)out_w * h, [&](int y0, int y1) {
+    for (int y = y0; y < y1; ++y) {
         const uint8_t* row = src + (size_t)y * w * 3;
         uint8_t* orow = dst + (size_t)y * out_w * 3;
         for (int o = 0; o < out_w; ++o) {
@@ -119,23 +121,42 @@ void pass_x(const uint8_t* src, int w, int h, uint8_t* dst, int out_w) {
             orow[3 * o + 2] = clip_fixed(a2);
         }
     }
+    });
 }
 
-// one pass along y: src (w x h) -> dst (w x out_h)
+// one pass along y: src (w x h) -> dst (w x out_h).  A row is built tap by tap over its whole width (each source row read once, in order) in int32 when the
+// largest possible sum fits, which it does for every Keys-cubic filter (the weights add to 2^22 and the negative lobes are a quarter of that); the int64 loop is the
+// same sum for a filter that could overflow.  Rows are independent, so they run on several threads.
 void pass_y(const uint8_t* src, int w, int h, uint8_t* dst, int out_h) {
     const Taps t = make_taps(h, out_h);
     const size_t rb = (size_t)w * 3;
-    for (int o = 0; o < out_h; ++o) {
-        const int32_t* k = &t.w[(size_t)o * (size_t)t.stride];
-        const int n = t.count[(size_t)o];
-        const uint8_t* base = src + (size_t)t.first[(size_t)o] * rb;
-        uint8_t* orow = dst + (size_t)o * rb;
-        for (size_t x = 0; x < rb; ++x) {
-            int64_t a = (int64_t)1 << (kPrecisionBits - 1);
-            for (int i = 0; i < n; ++i) a += (int64_t)base[(size_t)i * rb + x] * k[i];
-            orow[x] = clip_fixed(a);
+    par_rows(out_h, (int64_t)w * out_h, [&](int o0, int o1) {
+        std::vector<int32_t> acc32(rb);
+        for (int o = o0; o < o1; ++o) {
+            const int32_t* k = &t.w[(size_t)o * (size_t)t.stride];
+            const int n = t.count[(size_t)o];
+            const uint8_t* base = src + (size_t)t.first[(size_t)o] * rb;
+            uint8_t* orow = dst + (size_t)o * rb;
+            int64_t sum_abs = 0;
+            for (int i = 0; i < n; ++i) sum_abs += k[i] < 0 ? -(int64_t)k[i] : (int64_t)k[i];
+            if (255 * sum_abs + ((int64_t)1 << (kPrecisionBits - 1)) < (int64_t)INT32_MAX) {
+                std::fill(acc32.begin(), acc32.end(), (int32_t)1 << (kPrecisionBits - 1));
+                for (int i = 0; i < n; ++i) {
+                    const uint8_t* r = base + (size_t)i * rb;
+                    const int32_t ki = k[i];
+                    int32_t* a = acc32.data();
+                    for (size_t x = 0; x < rb; ++x) a[x] += (int32_t)r[x] * ki;
+                }
+                for (size_t x = 0; x < rb; ++x) orow[x] = clip_fixed(acc32[x]);
+            } else {
+                for (size_t x = 0; x < rb; ++x) {
+                    int64_t a = (int64_t)1 << (kPrecisionBits - 1);
+                    for (int i = 0; i < n; ++i) a += (int64_t)base[(size_t)i * rb + x] * k[i];
+                    orow[x] = clip_fixed(a);
+                }
+            }
         }
-    }
+    });
 }
 
 }  // namespace

@@ -182,6 +182,7 @@ target_link_libraries(strata-vision-own-prep-check PRIVATE strata_vit_own)
 add_executable(strata-vision-own-compare compare_sve.cpp)
 # the clean resize (smart_resize, Pillow-exact bicubic, padded resize) against the frozen vectors (tests/data/clean_p2/image-vectors); no library needed
 add_executable(strata-vision-own-resize-vectors image_resize_vectors_test.cpp image_resize.cpp)
+target_link_libraries(strata-vision-own-resize-vectors PRIVATE Threads::Threads)   # the resize runs its rows on a few threads (par_rows.h)
 if(NOT MSVC)
   target_compile_options(strata-vision-own-resize-vectors PRIVATE -ffp-contract=off)
 else()

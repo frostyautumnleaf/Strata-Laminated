@@ -213,6 +213,32 @@ The server adds `--vision` to the engine's arguments when the section is present
 image: "Top-left: Red / Top-right: Green / Bottom-left: Blue / Bottom-right: Yellow", 1.0 s for encode + answer,
 reader at 916 MB RSS, `images: true` in `/health`.
 
+### Picture reader speed (2026-12-10)
+
+Three changes to `strata-vision`, none of which changes what the engine reads (the preparation is bit for bit the old one; the GPU tower is as close to the float32 CPU tower as before, or closer):
+
+- **Fused attention on NVIDIA cards of compute capability 8.0 and up** (`k_attn_fa_mma`, on by default; `STRATA_VIT_FA=0` gives the three-launch path back). The score product, the softmax and the value product were three
+  launches over a score matrix of N x N per head; now one flash-attention launch on the tensor cores keeps the scores in float32 and never writes them. The result is the same on every run.
+- **Picture preparation on a few threads**: the Pillow-exact bicubic resize runs its rows on up to 8 threads (and its vertical pass tap by tap in int32 where that cannot overflow), and the normalisation reads each
+  channel's 256 values from a table. Every byte and float is the old one (checked on 15 sizes from 1 x 1 to 5000 x 100, one thread and many; the frozen Pillow vectors still pass).
+  `STRATA_VIT_PREP_THREADS=1` runs it on one thread.
+- **CPU reader: one thread per physical core** (Linux; `STRATA_VIT_CPU_PIN=0` leaves the threads to the scheduler). Two of the team's threads on the two halves of one core shared its execution units.
+
+Measured on an RTX 5070 Ti and a Ryzen 7 5800X (8 cores, AVX2), `mmproj-BF16.gguf` of Qwen4-35B-A3B, median of 10 encodes after the first (CPU: 5), time from the file to the embeddings:
+
+| Picture | Reader | Before | After |
+| --- | --- | ---: | ---: |
+| 512 x 512 JPEG, 256 tokens | GPU | 22 ms | 20 ms |
+| 1344 x 896, 1,014 tokens | GPU | 170 ms | 98 ms |
+| 1536 x 1536 (to 1024 x 1024), 1,024 tokens | GPU | 165 ms | 104 ms |
+| 3000 x 2000, 4,056 tokens | GPU | 1,985 ms | 752 ms |
+| 512 x 512 JPEG, 256 tokens | CPU, 8 threads | 1,395 ms | 1,228 ms |
+
+Against the float32 CPU tower every row of every picture read at least 0.9998 (cosine) before and after. On eight pictures from 12 to 4,056 tokens the fused path's overall error (relative L2) was smaller than the old
+path's on seven and a little larger on the 512 x 512 one (0.00209 against 0.00185); its worst row was higher on five and lower by at most 3.5e-5 on three; and every encode was byte-identical to the next.
+`fa_check.py` in `terminal/tools/vision/own` runs the check on any pictures.
+Not measured: the AMD, Intel and Mac readers (the fused kernel is NVIDIA-only here; AMD has its own on gfx1151), and cards below compute capability 8.0 keep the old path. CPU readers on a Windows or Mac PC get the faster preparation but not the core pinning.
+
 ### Concurrent read + decode (`STRATA_PIPED_CONCURRENT=1`)
 
 The engine's reader-thread path (`generate.cpp:21161`, documented in BATCHING.md) decodes while a prompt is being
