@@ -218,6 +218,23 @@ int main() {
         check(same, "add is h + d in every stream (bitwise)");
     }
 
+    // ---- a prompt chunk of more than 65535 rows (the tokens ride the grid's x; a grid y of 65535 refused the launch)
+    {
+        constexpr int64_t kBig = 65600;
+        float* dBig = dalloc<float>((size_t) (kBig * D));
+        ck(cudaMemset(dBig, 0, (size_t) (kBig * D) * sizeof(float)), "memset big");
+        k::cvec_apply(dBig, kLayer, kBig, D, nullptr, 0, nullptr, 0, false, nullptr);
+        ck(cudaGetLastError(), "launch of 65,600 rows");
+        ck(cudaDeviceSynchronize(), "add on 65,600 rows");
+        std::vector<float> last((size_t) D);
+        ck(cudaMemcpy(last.data(), dBig + (kBig - 1) * D, (size_t) D * sizeof(float), cudaMemcpyDeviceToHost), "read the last row");
+        bool same = true;
+        for (int64_t c = 0; c < HC; ++c)
+            for (int64_t j = 0; j < N; ++j) same = same && last[(size_t) (c * N + j)] == dir[(size_t) (kLayer * N + j)];
+        check(same, "the last of 65,600 rows got d in every stream");
+        cudaFree(dBig);
+    }
+
     std::printf(g_fail ? "cvec_parity: %d FAILED\n" : "cvec_parity: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }
