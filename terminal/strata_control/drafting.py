@@ -1966,6 +1966,103 @@ def q4_lite_draft_mode(cfg: dict[str, Any], family: str | None = None) -> str | 
     return None
 
 
+# ---- a DFlash2 drafter given as a GGUF (Unsloth's dflash-Qwen4-35B-A3B-Q4_K_M.gguf, architecture `dflash`): made into the engine's pack at the start, once ----
+GGUF_PACK_TOOL = "dflash2_gguf_pack.py"        # terminal/tools/: dflash2_gguf_pack.convert
+GGUF_PACK_TAP = "block-input"                  # the GGUF's target_layers are the layers whose INPUT is read: the pack gets the layer before and is run with this tap
+
+
+def is_dflash_gguf(path: str | os.PathLike[str] | None) -> bool:
+    """Is this file a GGUF whose architecture is `dflash` (a DFlash2 drafter)?  Only the first bytes are read; never raises."""
+    try:
+        p = Path(path).expanduser() if path else None
+        if p is None or not p.is_file():
+            return False
+        with p.open("rb") as f:
+            head = f.read(1 << 16)
+        return head[:4] == b"GGUF" and b"general.architecture" in head and b"dflash" in head[:4096]
+    except (OSError, ValueError):
+        return False
+
+
+def _gguf_pack_tool():
+    import importlib.util
+    tool = Path(__file__).resolve().parent.parent / "tools" / GGUF_PACK_TOOL
+    spec = importlib.util.spec_from_file_location("dflash2_gguf_pack", tool)
+    if spec is None or spec.loader is None or not tool.is_file():
+        raise OSError(f"{GGUF_PACK_TOOL} is not in this Strata")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def gguf_pack_path(gguf: str | os.PathLike[str], data_dir: str | Path | None = None) -> Path:
+    """Where the pack made from this GGUF lives: the model data folder's ``dflash2`` folder when there is one, else beside the file when that folder can be written, else the
+    user's cache.  The name has the file's size and time in it, so another file under the same name gets its own pack."""
+    src = Path(gguf).expanduser()
+    try:
+        st = src.stat()
+        key = hashlib.sha1(f"{src.resolve()}|{st.st_size}|{st.st_mtime_ns}".encode()).hexdigest()[:8]
+    except OSError:
+        key = "00000000"
+    name = f"{src.stem}-{key}.q8_0.pack"
+    for folder in ((Path(data_dir) / FOLDER) if data_dir else None, src.parent):
+        if folder is not None and (folder.is_dir() or folder == src.parent) and os.access(folder, os.W_OK):
+            return folder / name
+    return Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "strata" / FOLDER / name
+
+
+def ensure_gguf_pack(gguf: str | os.PathLike[str], data_dir: str | Path | None = None, say=None) -> Path | None:
+    """The pack of a DFlash2 GGUF, made now when it is not there yet (a few seconds, no network); None when it cannot be made (the reason goes to ``say``)."""
+    say = say or (lambda text: print(f"[strata] {text}", file=sys.stderr, flush=True))
+    out = gguf_pack_path(gguf, data_dir)
+    if custom_pack_ok(out):
+        return out
+    try:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        say(f"DFlash2: making the drafter pack from {Path(gguf).name} (your own file, nothing to download) ...")
+        _gguf_pack_tool().convert(gguf, out, say=lambda *_: None)
+    except Exception as e:      # noqa: BLE001 - the start goes on without this drafter; the reason is said once
+        say(f"DFlash2: the drafter could not be made from {Path(gguf).name} ({e}); the start goes on without it")
+        return None
+    return out if custom_pack_ok(out) else None
+
+
+def convert_gguf_drafters(cfg: dict[str, Any], data_dir: str | Path | None = None) -> bool:
+    """A run config that names a DFlash2 GGUF as its drafter (``"draft_model"``, ``"dflash2": {"pack": ...}``, or ``--draft-model`` in ``args`` / ``user_args``) gets the pack made from it
+    (ensure_gguf_pack) in its place, and ``"draft_tap": "block-input"`` unless a tap is named.  Changes ``cfg`` in place; True when a file was replaced.  A file that is not a DFlash2 GGUF is left
+    alone; one that cannot be converted stays as it is (the pack check then fails and the start uses another drafter)."""
+    if not isinstance(cfg, dict):
+        return False
+    done: dict[str, str] = {}
+
+    def swap(value: Any) -> Any:
+        text = str(value or "").strip()
+        if not text or not text.lower().endswith(".gguf") or not is_dflash_gguf(text):
+            return value
+        if text not in done:
+            made = ensure_gguf_pack(text, data_dir)
+            done[text] = str(made) if made else text
+        return done[text]
+
+    block = cfg.get("dflash2")
+    if isinstance(block, dict) and block.get("pack"):
+        block["pack"] = swap(block["pack"])
+    elif isinstance(block, str) and block:
+        cfg["dflash2"] = swap(block)
+    if cfg.get("draft_model"):
+        cfg["draft_model"] = swap(cfg["draft_model"])
+    for key in ("args", "user_args"):
+        items = cfg.get(key)
+        if isinstance(items, list):
+            for i in range(len(items) - 1):
+                if str(items[i]) == "--draft-model":
+                    items[i + 1] = swap(items[i + 1])
+    changed = any(old != new for old, new in done.items())
+    if changed and custom_tap(cfg) is None and not _flag_value(cfg.get("user_args") or [], "--draft-tap") and not _flag_value(cfg.get("args") or [], "--draft-tap"):
+        cfg["draft_tap"] = GGUF_PACK_TAP
+    return changed
+
+
 def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | None = None, family: str | None = None,
           backend: str | None = None, archs: Any = None, vram_mib: float | None = None, split: bool = False, slots: int = 0,
           engine: str | os.PathLike[str] | None = None, stages: int = 1) -> Decision:
@@ -1985,6 +2082,7 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
     ``--draft-conf`` / ``--mtp-draft-vocab`` in ``user_args`` stays the person's own).
     `engine` is the engine program that will start (None: not known, the usual flags): an engine that only takes `--mtp DIR` for the vocabulary gets that
     (still without the MTP layer), and an engine without `--draft-fallback` gets no DFlash2 flag at all (the MTP, said in one line)."""
+    convert_gguf_drafters(cfg, data_dir)                  # a DFlash2 drafter named as a GGUF becomes its pack (made once, here: the start never downloads)
     args = [str(a) for a in cfg.get("args") or []]
     if normalize(cfg.get("drafting")) == "manual":
         # The caller supplies all draft flags, including a model-specific pack.

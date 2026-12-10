@@ -163,6 +163,11 @@ def pack(st_path, cfg_path, out_path, say=print, q4=False, q4_selector=False):
         "mask_token": dc["mask_token_id"], "rank": dc["selector_rank"], "top_k": dc["selector_top_k"], "taps": dc["target_layer_ids"],
         "vocab": cfg["vocab_size"], "source": src_label,
     }
+    return write_pack(out_path, meta, tensors, blobs, say)
+
+
+def write_pack(out_path, meta, tensors, blobs, say=print):
+    """Write a DF2P v1 file: the cfg lines of `meta`, the tensors' index (name, dtype, shape, bytes) and their data, each 256-byte aligned.  Returns its size."""
     # offsets: relative to the end of the (padded) index; 256-byte aligned
     off = 0
     for t in tensors:

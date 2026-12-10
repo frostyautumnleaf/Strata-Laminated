@@ -306,6 +306,9 @@ GemmaRMSNorm, immediately before attention, shape [tokens, 2048] - vLLM captures
 the verifier's `mixed` buffer of layer `target + 1` and shifts the layer split's per-stage share and slot0 with it.
 The Metal engine refuses the flag (its window writes output taps only).
 
+**Update, 2026-12-10: this block no longer applies to the engine in this tree.**  `Dflash2Drafter::load` now accepts any width that is a multiple of 512 up to 3072, 128-wide heads, and a K/V head count that divides
+heads / 4; a Qwen4 pack (16 heads, 2 K/V heads, hidden 2048) loads and drafts (section 20).  The text below is what was true when it was written.
+
 **What still blocks the Qwen4 drafter in Strata's engine (not fixed here):** `Dflash2Drafter::load` refuses the
 pack's geometry outright - `NH_ != 32 || NKV_ != 8 || HD_ != 128 || rank_ != 256 || N_ != 2560` - and that is not a
 conservative check: the attention kernel is written for 8 K/V heads x 4 query heads (32 queries) and the ring log's
@@ -550,3 +553,29 @@ NVIDIA (CUDA), AMD (HIP) and Mac (Metal) hold every type, and Intel Arc (SYCL) l
 `terminal/strata_control/qwen4_family.py` is the header's trunk tensors plus the header, and the same sum gives the measured views of UD-IQ3_XXS and UD-Q4_K_XL to the byte.
 **Not checked:** the model was not downloaded or run here, so there is no speed, quality (top-1 / KL) or VRAM number for it, and the pack size and the 15 GiB card floor are estimates
 taken from UD-IQ3_XXS. Run it once and report the numbers (see [COMMUNITY_BENCHMARKS.md](COMMUNITY_BENCHMARKS.md)).
+
+## 20. Unsloth's DFlash2 drafter file (`dflash-Qwen4-35B-A3B-Q4_K_M.gguf`)
+
+A GGUF with `general.architecture = dflash` (395 M weights: 5 layers, 16 heads, 2 K/V heads, hidden 2048, a 248,320-row selector; Q4_K with a few Q6_K tensors) is llama.cpp's layout of the same drafter as
+RadixArk's `Qwen4-35B-A3B-Dflash2` checkpoint. The engine reads its own pack, not a GGUF, so Strata converts it once, on your computer, with no download:
+
+```sh
+python terminal/tools/dflash2_gguf_pack.py dflash-Qwen4-35B-A3B-Q4_K_M.gguf drafter.pack      # 3 s, 539 MB: Q8_0 matrices, bfloat16 selector (--q4_0 / --q4_0-selector make it smaller)
+```
+
+or name the GGUF in the run config and let the start make it (`drafting.convert_gguf_drafters`, once; the pack goes in the model data folder's `dflash2` folder, else beside the file, else `~/.cache/strata/dflash2`):
+
+```json
+"drafting": "dflash2",
+"dflash2": {"pack": "/path/dflash-Qwen4-35B-A3B-Q4_K_M.gguf", "family": "qwen4"}
+```
+
+`"draft_model": "<gguf>"`, or `--draft-model <gguf>` in `args` / `user_args`, works the same. The conversion renames the tensors to the checkpoint's, changes nothing else in them, and sets the taps one layer
+before the GGUF's `target_layers` (the GGUF says 20, 24, 28, 32, 36, the checkpoint 19, 23, 27, 31, 35: llama.cpp counts the layer whose input is read), so the start adds `--draft-tap block-input` unless you named a tap.
+DFlash2 stays opt-in: nothing picks it for you, and the MTP layer is still the default drafter.
+
+**Checked:** the file's tensor shapes against the checkpoint's safetensors header (read over HTTP, header only: every shape lines up, `use_gemma_norm` is false so no norm offset is needed); the pack passes
+`custom_pack_ok` and the engine's own load; `dflash2_load_check` (a new test program, `cmake --build <dir> --target dflash2_load_check`) loads it on an RTX 5070 Ti with no target model, feeds random tap rows, and gets 7
+finite, repeatable drafts in 0.59 ms a round with 528 MiB of VRAM; the flags `drafting.apply` builds carry the pack and `--draft-tap block-input`.
+**Not checked:** the drafts were not compared with the checkpoint's own (its weights were not downloaded, so there is no numeric reference), and the drafter was not run against Qwen4-35B-A3B, so there are no
+acceptance or speed numbers. Treat it as working but unmeasured until someone runs it with the model and compares it with MTP.
