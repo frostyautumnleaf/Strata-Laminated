@@ -2733,6 +2733,26 @@ class OutputParser:
             self._held = self._prefixed(len(delta))
         return self._feed()
 
+    def _think_in_call(self, body: str, end: int) -> int:
+        """Where the thinking ends inside a call held in the reasoning (`body` is the call without its `<tool_call>`; `end` is where
+        it ends, -1 while it is still arriving), or -1 when it does not.  A `</think>` the model wrote INSIDE a parameter's value is the
+        value's text, not the end of the thinking: a file about the tags, a grep or a sed for them (a model working on code that
+        deals with `<think>` writes them all the time, and the whole call used to fall back to reasoning text, so nothing ran).  It
+        is the value's text when the call so far is `<function=NAME>` with a `<parameter=` still open, no new `<tool_call>` comes
+        after the tag, and the call is whole after it - or is still arriving (held until it is whole; at the end of the turn the
+        tag ends the thinking as it always did, for a call the model began and dropped before it answered)."""
+        pos = body.find(THINK_END)
+        while pos >= 0:
+            head = body[:pos]
+            in_value = (re.match(r"\s*<function=\s*[^<>\s]+\s*>", head) is not None
+                        and head.count("<parameter=") > head.count("</parameter>")
+                        and CALL_START not in body[pos:]
+                        and (end >= pos or (end < 0 and not self._final)))
+            if not in_value:
+                return pos
+            pos = body.find(THINK_END, pos + len(THINK_END))
+        return -1
+
     def _feed(self) -> list[Event]:
         out: list[Event] = []
         while True:
@@ -2741,7 +2761,8 @@ class OutputParser:
                 # as a call) until it ends: a declared name is then a tool call, anything else stays reasoning text.
                 lead = 0 if self.rbare else len(CALL_START)   # #5804: a bare `<function=` call in the reasoning has no wrapper
                 body = self.buf[lead:]
-                end, think = call_end(body, hold=False), body.find(THINK_END)
+                end = call_end(body, hold=False)
+                think = self._think_in_call(body, end)
                 drop = len(CALL_END)
                 f = function_end(body)               # #4427: as in the answer, a following call opener confirms an omitted closer
                 if f >= 0 and (end < 0 or f < end) and re.match(r"<tool_call>\s*<function=\s*[^<>\s]+\s*>", body[f:].lstrip()):
