@@ -8619,6 +8619,9 @@ def make_handler(svc: Service):
                     except EngineDied as e:
                         self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                     return
+                if path in ("/tokenize", "/detokenize", "/apply-template", "/v1/chat/completions/count_tokens"):
+                    self._tokens_route(path, req)          # llama.cpp's token routes, and an exact count of a chat request
+                    return
                 if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
                     check_model = getattr(svc, "check_model", None)
                     if callable(check_model):
@@ -9355,6 +9358,55 @@ def make_handler(svc: Service):
                                           "reasoning.encrypted_content" in include, validator is not None)
             # the request is also the sampling dict, as on the chat path (temperature, top_p, top_k, seed, ...)
             return ids, thinking, tools, max_new, asm, validator, req, force
+
+        def _tokens_route(self, path, req):
+            """The tokenizer of the loaded model, for a client that wants the real number of tokens of a text and not a
+            guess from its length.  The routes are llama.cpp's, so one client reads both servers:
+
+              POST /tokenize        {"content": text | "contents": [text, ...], "add_special": false, "parse_special": true,
+                                     "with_pieces": false}  ->  {"tokens": [...]} (a list of {"id", "piece"} with_pieces);
+                                     "contents" answers {"counts": [n, ...]} in one request, for many messages at once
+              POST /detokenize      {"tokens": [...]}  ->  {"content": text}
+              POST /apply-template  {"messages": [...], "tools": [...]}  ->  {"prompt": the text the model would read}
+              POST /v1/chat/completions/count_tokens  an OpenAI chat request  ->  {"input_tokens": n}, the prompt this
+                                     server would read for it (as /v1/messages/count_tokens does for Anthropic's)
+
+            The model does not run, and the engine is not touched."""
+            tok = svc.tok
+            if path == "/detokenize":
+                ids = req.get("tokens")
+                if not isinstance(ids, list) or any(isinstance(i, bool) or not isinstance(i, int) or i < 0 for i in ids):
+                    raise ValueError("tokens: a list of token ids")
+                return self._json(200, {"content": tok.decode(ids)})
+            if path == "/tokenize":
+                special = req.get("parse_special", True)
+                if not isinstance(special, bool) or not isinstance(req.get("add_special", False), bool):
+                    raise ValueError("add_special and parse_special: true or false")
+                many = req.get("contents")
+                if many is not None:
+                    if not isinstance(many, list) or any(not isinstance(t, str) for t in many):
+                        raise ValueError("contents: a list of texts")
+                    return self._json(200, {"counts": [len(tok.encode(t, parse_special=special)) for t in many]})
+                text = req.get("content")
+                if not isinstance(text, str):
+                    raise ValueError("content: a text")
+                ids = tok.encode(text, parse_special=special)
+                if req.get("with_pieces") is True:
+                    return self._json(200, {"tokens": [{"id": i, "piece": tok.decode([i])} for i in ids]})
+                return self._json(200, {"tokens": ids})
+            req = svc.with_shared(req, "openai")
+            messages, tools, kw = openai_to_messages(req, svc.template.keeps_late_system)
+            require_messages(messages)
+            shown = openai_template_tools(req, tools)
+            if tool_choice_of(req.get("tool_choice"))[0] == "none":
+                tools = shown = None
+            if path == "/apply-template":
+                marked, marked_tools, changed = mark_think_literals(messages, shown, svc.literals)
+                prompt = svc.render_prompt(marked, marked_tools, kw)
+                if changed:
+                    prompt, _ = unmark_think_literals(prompt, svc.literals)
+                return self._json(200, {"prompt": prompt})
+            self._json(200, {"input_tokens": len(svc.encode_prompt(messages, shown, kw, store=False))})
 
         def _count_tokens(self, req):
             """Anthropic's token count, which Claude Code asks for its context figures: the prompt this server would

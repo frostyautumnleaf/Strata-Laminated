@@ -479,6 +479,7 @@ The server listens on `http://127.0.0.1:8080` (`--port` in setup, or edit the ru
 | --- | --- |
 | OpenAI Chat Completions (stream and non-stream, tools) | `POST /v1/chat/completions` |
 | Anthropic Messages (stream and non-stream, tools) | `POST /v1/messages` |
+| The model's own token count, without running it (llama.cpp's routes, plus an exact count of a chat request) | `POST /tokenize` (`content`, or `contents` for many texts at once), `POST /detokenize`, `POST /apply-template`, `POST /v1/chat/completions/count_tokens`, `POST /v1/messages/count_tokens` |
 | OpenAI Responses (stream and non-stream, tools; stateless, [below](#the-responses-api-and-codex-cli)) | `POST /v1/responses` |
 | Model list and health | `GET /v1/models`, `GET /v1/models/{id}`, `GET /models`, `GET /health` |
 | Model properties | `GET /props` (also accepts `?model=<loaded-model-id>`) |
