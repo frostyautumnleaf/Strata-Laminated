@@ -3410,6 +3410,7 @@ class Vision:
     #: waits: 2 chats of 60 screenshots made every request wait 20 s before the engine saw it (the limit was 64).  The vision section's "cache_max" sets it
     #: (each file is about 8 MB for a 1,024 token picture, so the default 1,024 is at most about 8 GB of temporary files, normally far less: only pictures that were sent are there).
     DEFAULT_CACHE_MAX = 1024
+    cache_max = DEFAULT_CACHE_MAX            # (__init__ sets the configured one)
 
     @staticmethod
     def cache_limit(cfg: dict) -> int:

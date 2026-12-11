@@ -7021,13 +7021,14 @@ class VisionArgs(unittest.TestCase):
 
 
 class VisionCacheEviction(unittest.TestCase):
-    """#1072: the cache of encoded images keeps 64; a request's own images are never evicted for a later one."""
+    """#1072: the cache of encoded images keeps cache_max (64 here); a request's own images are never evicted for a later one."""
 
     def make(self, d):
         import serve.server as server
         v = server.Vision.__new__(server.Vision)
         v.dir, v.cache, v.lock = d, {}, threading.RLock()
         v.cache_batches = 0
+        v.cache_max = 64                     # the tests are about the eviction, so a small limit (the default is 1,024)
         v.load = lambda src: src
 
         class Pipe:
