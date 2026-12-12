@@ -115,10 +115,32 @@ class FetchInOwnFolder(unittest.TestCase):
         self.assertEqual(small["mmproj"], str(lay.data / "models" / NAME))
         self.assertGreaterEqual(small["threads"], 1)
         big = lay.fetch(hardware={"vram_gb": 48, "make": "nvidia", "arch": 86})["vision"]
-        self.assertEqual((big["gpu"], big["max_tokens"]), (True, 1024), "from 24 GB the GPU reader")
+        self.assertEqual((big["gpu"], big["max_tokens"]), (True, 4096), "from 24 GB the GPU reader")
         self.assertNotIn("threads", big)
         cpu = lay.fetch(asked="cpu", hardware={"vram_gb": 48, "make": "nvidia", "arch": 86})["vision"]
         self.assertFalse(cpu["gpu"], "what the person asked for is kept")
+
+    def test_a_gpu_config_that_holds_the_old_default_follows_the_new_one(self):
+        # 1,024 was the card's default (a picture was shrunk to it): an earlier config that holds it is not a choice. Other numbers are.
+        lay = Layout(self.base)
+        hw = {"vram_gb": 48, "make": "nvidia", "arch": 86}
+        for earlier, want in ((1024, 4096), (2048, 2048), (8192, 8192)):
+            with self.subTest(earlier=earlier):
+                base = json.loads(lay.config.read_text(encoding="utf-8"))
+                lay.config.write_text(json.dumps({**base, "vision": {"gpu": True, "max_tokens": earlier}}), encoding="utf-8")
+                got = lay.fetch(hardware=hw)["vision"]["max_tokens"]
+                self.assertEqual(got, want)
+
+    def test_setup_follows_the_new_default_over_an_earlier_1024(self):
+        import json
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            for earlier, want in ((1024, 4096), (2048, 2048)):
+                f = Path(d) / "earlier.json"
+                f.write_text(json.dumps({"vision": {"gpu": True, "max_tokens": earlier}}), encoding="utf-8")
+                self.assertEqual(setup.vision_tokens(None, "gpu", f), want)
+            self.assertEqual(setup.vision_tokens(None, "gpu", None), 4096)
+            self.assertEqual(setup.vision_tokens(None, "cpu", None), 300)
 
     def test_a_copy_already_on_the_computer_is_used_where_it_is(self):
         lay = Layout(self.base)

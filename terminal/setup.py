@@ -1023,7 +1023,8 @@ ESP_VECTOR = ROOT / "data" / "experimental-speed-projection" / "Qwen3.8-Flash-Ne
 # the image encoder on the GPU (~1.2 GB at 1024 image tokens) warms up before the engine starts, so the engine
 # sizes its expert slots around it and the default reserve (700 MiB) is enough; engines before 0.1.2 need more
 VISION_GPU_SMALL_RESERVE_MIB = 1000    # the tip for images on a <= 12 GB card (the engine's LOW line asked ~1003)
-VISION = {"gpu": {"max_tokens": 1024, "reserve_mib": 700},
+OLD_GPU_VISION_TOKENS = 1024          # the GPU reader's default before it was 4096: an earlier config that holds it is not the person's choice
+VISION = {"gpu": {"max_tokens": 4096, "reserve_mib": 700},
           "cpu": {"max_tokens": 300, "reserve_mib": 0}}      # the CPU reader takes no VRAM: no reserve (serve/server.py adds 700 only for a GPU reader)
 EXE = "strata.exe" if WIN else "strata"
 VEXE = "strata-vision.exe" if WIN else "strata-vision"
@@ -9378,7 +9379,8 @@ def vision_tokens(asked: int | None, vision: str, earlier: Path | None) -> int:
         except (OSError, ValueError, AttributeError):
             v = None
         mt = v.get("max_tokens") if isinstance(v, dict) and bool(v.get("gpu")) == (vision == "gpu") else None
-        if isinstance(mt, int) and mt > 0 and mt != default:
+        # a GPU reader's 1,024 is the old default (a picture was shrunk to it before the default was 4,096), not a choice: it follows the default
+        if isinstance(mt, int) and mt > 0 and mt != default and not (vision == "gpu" and mt == OLD_GPU_VISION_TOKENS):
             asked = mt
     if asked is None:
         return default

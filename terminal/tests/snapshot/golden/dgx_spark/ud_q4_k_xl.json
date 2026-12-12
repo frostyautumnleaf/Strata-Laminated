@@ -80,7 +80,7 @@
      "mmproj": "<ROOT>/data/models/mmproj-Qwen3.8-Flash-Next-BF16.gguf",
      "model": "<ROOT>/data/models/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00003.gguf",
      "gpu": true,
-     "max_tokens": 1024
+     "max_tokens": 4096
     }
    },
    "engine": {

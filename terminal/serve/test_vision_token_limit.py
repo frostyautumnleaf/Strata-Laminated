@@ -1,5 +1,5 @@
 """I7 (tools and images review, 2026-10-22): a picture reader without vision.max_tokens in its config was unclamped, and #3690 saw one
-picture become 93,700 image tokens.  The server gives every reader a limit (GPU 1024, CPU 300) unless the config names one, and logs a
+picture become 93,700 image tokens.  The server gives every reader a limit (GPU 4096, CPU 300) unless the config names one, and logs a
 picture that came back over 4 times the limit.
 
     python -m unittest serve.test_vision_token_limit
@@ -20,19 +20,21 @@ def limit_of(cfg):
 
 class TokenLimit(unittest.TestCase):
     def test_a_config_without_max_tokens_gets_the_default_of_its_kind(self):
-        self.assertEqual(limit_of({**BASE, "gpu": True}), 1024)
+        self.assertEqual(limit_of({**BASE, "gpu": True}), 4096)
         self.assertEqual(limit_of({**BASE, "gpu": False}), 300)
         self.assertEqual(limit_of(dict(BASE)), 300)
 
     def test_a_limit_the_person_set_is_kept_not_capped(self):
         self.assertEqual(limit_of({**BASE, "gpu": True, "max_tokens": 4096}), 4096)
+        self.assertEqual(limit_of({**BASE, "gpu": True, "max_tokens": 1024}), 1024)
+        self.assertEqual(limit_of({**BASE, "gpu": True, "max_tokens": 8192}), 8192)
         self.assertEqual(limit_of({**BASE, "max_tokens": "512"}), 512)
 
     def test_zero_still_means_no_limit(self):
         self.assertIsNone(limit_of({**BASE, "gpu": True, "max_tokens": 0}))
 
     def test_an_unreadable_value_falls_back_to_the_default(self):
-        self.assertEqual(limit_of({**BASE, "gpu": True, "max_tokens": "lots"}), 1024)
+        self.assertEqual(limit_of({**BASE, "gpu": True, "max_tokens": "lots"}), 4096)
 
     def test_min_tokens_is_unchanged(self):
         args = server.Vision.reader_args({**BASE, "gpu": True, "min_tokens": 768})

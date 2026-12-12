@@ -33,10 +33,10 @@ encoder choices are the Flash-Next ones ([Images](DETAILS.md#images-vision)).
 Pictures are on by default, by the same rule as for every model on NVIDIA and AMD cards:
 
 - The CPU reader runs under 24 GB of graphics memory. It takes a few seconds per picture and no VRAM.
-- The card's reader runs from 24 GB (GPU encoder, about 1.2 GB of VRAM at up to 1,024 image tokens). On AMD it is
+- The card's reader runs from 24 GB (GPU encoder, about 1.2 GB of VRAM measured at up to 1,024 image tokens; the default limit is 4,096, which needs more: see `docs/VRAM_ELASTIC.md`). On AMD it is
   `strata-vision-hip`, with the CPU reader as its fallback.
 
-Your explicit choice is kept, with a note. A picture becomes up to 1,024 tokens of the context (the CPU default is 300).
+Your explicit choice is kept, with a note. A picture becomes up to 4,096 tokens of the context (the CPU default is 300; the card's default used to be 1,024).
 The engine puts the encoder's rows where the prompt has `<|image_pad|>` tokens and gives every row its 2-D position,
 interleaved M-RoPE as llama.cpp does for this model (rotary sections 11 / 11 / 10).
 
