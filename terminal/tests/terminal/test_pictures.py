@@ -109,7 +109,7 @@ class FetchInOwnFolder(unittest.TestCase):
     def test_the_section_is_the_one_setup_writes_for_this_card(self):
         lay = Layout(self.base)
         small = lay.fetch(hardware={"vram_gb": 12, "make": "nvidia", "arch": 120})["vision"]
-        self.assertEqual((small["gpu"], small["max_tokens"]), (False, 300), "under 24 GB the CPU reader")
+        self.assertEqual((small["gpu"], small["max_tokens"]), (False, 4096), "under 24 GB the CPU reader")
         self.assertEqual(small["exe"], str(lay.reader))
         self.assertEqual(small["model"], str(lay.gguf))
         self.assertEqual(small["mmproj"], str(lay.data / "models" / NAME))
@@ -135,12 +135,12 @@ class FetchInOwnFolder(unittest.TestCase):
         import json
         import tempfile
         with tempfile.TemporaryDirectory() as d:
-            for earlier, want in ((1024, 4096), (2048, 2048)):
+            for gpu, earlier, want in ((True, 1024, 4096), (True, 2048, 2048), (False, 300, 4096), (False, 1024, 1024)):
                 f = Path(d) / "earlier.json"
-                f.write_text(json.dumps({"vision": {"gpu": True, "max_tokens": earlier}}), encoding="utf-8")
-                self.assertEqual(setup.vision_tokens(None, "gpu", f), want)
+                f.write_text(json.dumps({"vision": {"gpu": gpu, "max_tokens": earlier}}), encoding="utf-8")
+                self.assertEqual(setup.vision_tokens(None, "gpu" if gpu else "cpu", f), want)
             self.assertEqual(setup.vision_tokens(None, "gpu", None), 4096)
-            self.assertEqual(setup.vision_tokens(None, "cpu", None), 300)
+            self.assertEqual(setup.vision_tokens(None, "cpu", None), 4096)
 
     def test_a_copy_already_on_the_computer_is_used_where_it_is(self):
         lay = Layout(self.base)
@@ -170,7 +170,7 @@ class FetchInOwnFolder(unittest.TestCase):
         cfg = json.loads(lay.config.read_text())
         cfg["vision"]["gpu"] = True                                  # an earlier value for the other reader does not carry over
         lay.config.write_text(json.dumps(cfg))
-        self.assertEqual(lay.fetch()["vision"]["max_tokens"], 300)
+        self.assertEqual(lay.fetch()["vision"]["max_tokens"], 4096)
 
     def test_an_ordinary_install_keeps_the_file_in_its_own_models_folder(self):
         lay = Layout(self.base, ordinary=True)

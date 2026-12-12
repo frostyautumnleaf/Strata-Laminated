@@ -1,5 +1,5 @@
 """I7 (tools and images review, 2026-10-22): a picture reader without vision.max_tokens in its config was unclamped, and #3690 saw one
-picture become 93,700 image tokens.  The server gives every reader a limit (GPU 4096, CPU 300) unless the config names one, and logs a
+picture become 93,700 image tokens.  The server gives every reader a limit (4096 for both) unless the config names one, and logs a
 picture that came back over 4 times the limit.
 
     python -m unittest serve.test_vision_token_limit
@@ -21,8 +21,8 @@ def limit_of(cfg):
 class TokenLimit(unittest.TestCase):
     def test_a_config_without_max_tokens_gets_the_default_of_its_kind(self):
         self.assertEqual(limit_of({**BASE, "gpu": True}), 4096)
-        self.assertEqual(limit_of({**BASE, "gpu": False}), 300)
-        self.assertEqual(limit_of(dict(BASE)), 300)
+        self.assertEqual(limit_of({**BASE, "gpu": False}), 4096)
+        self.assertEqual(limit_of(dict(BASE)), 4096)
 
     def test_a_limit_the_person_set_is_kept_not_capped(self):
         self.assertEqual(limit_of({**BASE, "gpu": True, "max_tokens": 4096}), 4096)

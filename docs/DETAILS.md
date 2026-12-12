@@ -1156,7 +1156,7 @@ them. The app, `strata launch` and setup use one rule for the reader:
 
 | Graphics memory | Default reader | Cost |
 | --- | --- | --- |
-| Under 24 GB (NVIDIA and AMD) | CPU reader | Nothing from the card, so the experts keep their room. About 3 s for a 300-token picture on 8 cores; more tokens take longer in proportion. |
+| Under 24 GB (NVIDIA and AMD) | CPU reader | Nothing from the card, so the experts keep their room. About 3 s for a 300-token picture on 8 cores (measured); a picture of up to 4,096 tokens takes longer in proportion. |
 | 24 GB or more | The card's reader, started by the first picture and stopped after 120 s without one (NVIDIA, one GPU) | 0.1-0.5 s per picture (measured at 1,024 image tokens; the limit is 4,096) once it runs, 1.2-1.4 s more for the first picture after a stop. It holds about 1.3 GB of VRAM only while pictures are being read; a start with no room is read on the CPU. On AMD, Intel and a Mac the reader stays on the card as before. |
 | Mac | The GPU (Metal) | Whatever its memory. |
 
@@ -1165,7 +1165,7 @@ Switch pictures off with `--vision no` (or "No" in the app and `strata launch`),
 the engine. Where no reader exists, pictures stay off and the screen says so (the Intel Arc engine has none yet). On AMD the
 card's reader is `strata-vision-hip`; if it cannot start, the server starts the CPU reader and prints one line ([AMD_HIP.md](AMD_HIP.md)).
 
-A picture becomes up to 4,096 tokens of the context on the card's reader (a 640x480 photo: 300; the default was 1,024, and a larger picture was shrunk to it). `vision.max_tokens` in the run config sets it. The same picture sent again, as chat apps do on
+A picture becomes up to 4,096 tokens of the context, on the card's reader and on the CPU reader (a 640x480 photo: 300). The limit used to be 1,024 on the card and 300 on the CPU, and a larger picture was shrunk to it. `vision.max_tokens` in the run config sets it. The same picture sent again, as chat apps do on
 every turn, is encoded once.
 
 ### Vision settings (the `"vision"` section of `strata-<model>.json`)

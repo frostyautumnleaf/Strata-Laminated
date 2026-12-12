@@ -3394,7 +3394,7 @@ class Vision:
     # What a picture may become when the config does not say (setup writes the same numbers, setup.VISION): an old, hand-edited or migrated
     # config without vision.max_tokens left the reader unclamped, and #3690 saw one picture become 93,700 image tokens (I7).  A key that is
     # there is the person's: 0 means no limit, as before.
-    DEFAULT_MAX_TOKENS = {"gpu": 4096, "cpu": 300}
+    DEFAULT_MAX_TOKENS = {"gpu": 4096, "cpu": 4096}
 
     @staticmethod
     def elastic_ask_mib(cfg: dict, max_tokens: int) -> int:
@@ -3422,7 +3422,7 @@ class Vision:
 
     @staticmethod
     def token_limit(cfg: dict) -> int:
-        """The --max-tokens of a reader config: its max_tokens, else the default of its kind (GPU 4096, CPU 300)."""
+        """The --max-tokens of a reader config: its max_tokens, else the default of its kind (4096 for both)."""
         if cfg.get("max_tokens") is not None:
             try:
                 return max(0, int(cfg["max_tokens"]))

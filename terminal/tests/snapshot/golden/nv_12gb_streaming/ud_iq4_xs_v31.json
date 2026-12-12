@@ -69,7 +69,7 @@
      "mmproj": "<ROOT>/data/models/mmproj-Qwen3.8-Flash-Next-BF16.gguf",
      "model": "<ROOT>/data/models/UD-IQ4_XS-v31/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00004.gguf",
      "gpu": false,
-     "max_tokens": 300,
+     "max_tokens": 4096,
      "threads": 8
     }
    },

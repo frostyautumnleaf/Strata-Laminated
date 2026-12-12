@@ -44,8 +44,8 @@ Progress = Callable[[str, int, int], None]    # (step in plain words, bytes done
 
 HF_DEFAULT = "https://huggingface.co"
 #: What a card of this kind needs for the picture reader (setup.py VISION): the images one picture becomes, and the CPU reader's thread cap.
-MAX_TOKENS = {"gpu": 4096, "cpu": 300}
-OLD_GPU_TOKENS = 1024      # the GPU reader's default before it was 4096: a config that holds it is not the person's choice
+MAX_TOKENS = {"gpu": 4096, "cpu": 4096}
+OLD_TOKENS = {"gpu": 1024, "cpu": 300}      # the defaults before they were 4096: a config that holds one is not the person's choice
 THREADS_CAP = 16
 #: Room kept beyond the file itself: the download is written next to its final place and then renamed.
 SPARE_BYTES = 256 * 1024 * 1024
@@ -330,8 +330,8 @@ def reader_section(engine_dir: Path, mmproj: Path, gguf: Path, asked: str, hardw
         return None, reader.note or WORDS["no_reader"]
     earlier = (previous or {}).get("max_tokens")
     same_device = bool((previous or {}).get("gpu")) == (reader.mode == "gpu")
-    # a GPU reader's 1,024 is the old default (pictures were shrunk to it), not a choice: it follows the default of 4,096
-    kept = isinstance(earlier, int) and earlier > 0 and same_device and not (reader.mode == "gpu" and earlier == OLD_GPU_TOKENS)
+    # an old default (GPU 1,024, CPU 300: pictures were shrunk to it) is not a choice: it follows the default of 4,096
+    kept = isinstance(earlier, int) and earlier > 0 and same_device and earlier != OLD_TOKENS[reader.mode]
     tokens = int(earlier) if kept else MAX_TOKENS[reader.mode]
     base = {"exe": str(reader.exe), "mmproj": str(mmproj), "model": str(gguf), "gpu": reader.mode == "gpu", "max_tokens": tokens}
     section = vision_reader.vision_section(reader, base)

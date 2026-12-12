@@ -1023,9 +1023,9 @@ ESP_VECTOR = ROOT / "data" / "experimental-speed-projection" / "Qwen3.8-Flash-Ne
 # the image encoder on the GPU (~1.2 GB at 1024 image tokens) warms up before the engine starts, so the engine
 # sizes its expert slots around it and the default reserve (700 MiB) is enough; engines before 0.1.2 need more
 VISION_GPU_SMALL_RESERVE_MIB = 1000    # the tip for images on a <= 12 GB card (the engine's LOW line asked ~1003)
-OLD_GPU_VISION_TOKENS = 1024          # the GPU reader's default before it was 4096: an earlier config that holds it is not the person's choice
+OLD_VISION_TOKENS = {"gpu": 1024, "cpu": 300}    # the defaults before they were 4096: an earlier config that holds one is not the person's choice
 VISION = {"gpu": {"max_tokens": 4096, "reserve_mib": 700},
-          "cpu": {"max_tokens": 300, "reserve_mib": 0}}      # the CPU reader takes no VRAM: no reserve (serve/server.py adds 700 only for a GPU reader)
+          "cpu": {"max_tokens": 4096, "reserve_mib": 0}}      # the CPU reader takes no VRAM: no reserve (serve/server.py adds 700 only for a GPU reader)
 EXE = "strata.exe" if WIN else "strata"
 VEXE = "strata-vision.exe" if WIN else "strata-vision"
 HVEXE = "strata-vision-hip.exe" if WIN else "strata-vision-hip"     # AMD: the picture reader on the GPU (tools/vision, STRATA_VISION_HIP)
@@ -9379,15 +9379,16 @@ def vision_tokens(asked: int | None, vision: str, earlier: Path | None) -> int:
         except (OSError, ValueError, AttributeError):
             v = None
         mt = v.get("max_tokens") if isinstance(v, dict) and bool(v.get("gpu")) == (vision == "gpu") else None
-        # a GPU reader's 1,024 is the old default (a picture was shrunk to it before the default was 4,096), not a choice: it follows the default
-        if isinstance(mt, int) and mt > 0 and mt != default and not (vision == "gpu" and mt == OLD_GPU_VISION_TOKENS):
+        # an old default (GPU 1,024, CPU 300: a picture was shrunk to it before the default was 4,096) is not a choice: it follows the default
+        if isinstance(mt, int) and mt > 0 and mt != default and mt != OLD_VISION_TOKENS.get(vision):
             asked = mt
     if asked is None:
         return default
     note = ""
-    if vision == "cpu" and asked > default:
-        note = (" - on the CPU a picture takes longer to encode the more tokens it gets (several seconds more at "
-                "1,024 than at 300)")
+    if vision == "cpu" and asked < default:
+        note = " - fewer tokens than the default: on the CPU a picture encodes faster, and reads small text worse"
+    elif vision == "cpu" and asked > default:
+        note = " - more than the default: on the CPU a picture takes longer to encode the more tokens it gets"
     elif asked > VISION["gpu"]["max_tokens"]:
         note = " - more than the encoder's default needs more VRAM and context per picture"
     ok(f"images: up to {asked} image tokens per picture (--vision-tokens; default {default}){note}")
@@ -14925,8 +14926,8 @@ def main() -> int:
                     help="let the model read images (on by default where the model can; yes = the best reader for this card: the CPU "
                          "under 24 GB of VRAM, the GPU from 24 GB, any make; gpu / cpu = that reader; no = text only)")
     ap.add_argument("--vision-tokens", type=int, metavar="N",
-                    help="the most image tokens a picture becomes (default 1024 with the encoder on the GPU, 300 on "
-                         "the CPU): more reads small text and charts better, and takes longer to encode; remembered "
+                    help="the most image tokens a picture becomes (default 4096, on the GPU and on the "
+                         "CPU): more reads small text and charts better, and takes longer to encode; remembered "
                          "for this model")
     # image generation (Qwen-Image): in preview, not offered in setup or --help; the options still work (docs/IMAGES.md)
     ap.add_argument("--images", choices=["qwen-image", "no"],
@@ -15763,7 +15764,7 @@ def main() -> int:
         say("  Images: the model can also read pictures (screenshots, photos, scanned pages). This adds a 0.9 GB")
         if small:
             say("  download. On a card under 24 GB the encoder runs on the CPU (a few seconds per picture, nothing taken")
-            say("  from the GPU, pictures read at up to 300 tokens; --vision-tokens 1024 for more detail): the GPU")
+            say("  from the GPU, pictures read at up to 4096 tokens, which takes longer on the CPU the larger the picture; --vision-tokens 1024 for faster): the GPU")
             say("  encoder keeps ~1.4 GB of VRAM free, which costs 3-5% of text speed on 16 GB cards (measured) and")
             say("  more on some PCs. --vision gpu if you want pictures in under a second.")
         else:
