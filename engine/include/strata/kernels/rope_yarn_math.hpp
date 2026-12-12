@@ -27,11 +27,11 @@
 
 namespace strata::kernels::yarn {
 
-// Dimension index at which a rotation count `beta` is reached (float64):  n_dims * ln(L / (beta * 2 pi)) / (2 ln base).
-STRATA_ROPE_SCALING_HD inline double corr_dim(int n_dims, double n_ctx_orig, double n_rot, double base) {
-    const double two_pi = 2.0 * 3.14159265358979323846;
-    const double numerator = (double)n_dims * log(n_ctx_orig / (n_rot * two_pi));
-    return numerator / (2.0 * log(base));
+// Dimension index at which a rotation count `beta` is reached: n_dims * ln(L / (beta * 2 pi)) / (2 ln base), in float32 as ggml's
+// ggml_rope_yarn_corr_dim has it (the trained length an int, the rest float).  In float64 a dim within float32's rounding of an integer
+// floored or ceiled to another pair than llama.cpp's (base 13,197,151 over 262,144 cells: the low bound at 13, ggml's at 14).
+STRATA_ROPE_SCALING_HD inline float corr_dim(int n_dims, int n_ctx_orig, float n_rot, float base) {
+    return (float)n_dims * STRATA_YARN_LOGF((float)n_ctx_orig / (n_rot * 2.0f * 3.14159265358979323846f)) / (2.0f * STRATA_YARN_LOGF(base));
 }
 
 // The factor the rotation angle is shrunk by: 1 for None, freq_scale_in when it is positive, else 1 / factor.
@@ -46,13 +46,14 @@ STRATA_ROPE_SCALING_HD inline double mscale(double ext_factor, double attn_facto
     return attn_factor * (1.0 + 0.1 * log(1.0 / freq_scale));
 }
 
-// Low and high correction dimensions, in pair units: low = max(0, floor(corr_dim(beta_fast))), high = min(n_rot - 1, ceil(corr_dim(beta_slow))).
+// Low and high correction dimensions, in pair units: low = max(0, floor(corr_dim(beta_fast))), high = min(n_rot - 1, ceil(corr_dim(beta_slow))),
+// the values of ggml_rope_yarn_corr_dims (float32; the trained length is taken as an int, so rope_scaling_invalid refuses one past 2^31 - 1).
 STRATA_ROPE_SCALING_HD inline void corr_dims(int n_rot, double orig_ctx, double beta_fast, double beta_slow, double base, double out[2]) {
-    const double lo = floor(corr_dim(n_rot, orig_ctx, beta_fast, base));
-    const double hi = ceil(corr_dim(n_rot, orig_ctx, beta_slow, base));
-    out[0] = lo > 0.0 ? lo : 0.0;
-    const double top = (double)(n_rot - 1);
-    out[1] = hi < top ? hi : top;
+    const float lo = floor(corr_dim(n_rot, (int)orig_ctx, (float)beta_fast, (float)base));
+    const float hi = ceil(corr_dim(n_rot, (int)orig_ctx, (float)beta_slow, (float)base));
+    out[0] = lo > 0.0f ? (double)lo : 0.0;
+    const float top = (float)(n_rot - 1);
+    out[1] = (double)(hi < top ? hi : top);
 }
 
 // Ramp over the pair index: 1 (extrapolate) below `low` falling linearly to 0 (interpolate) at `high`.  float32; the 0.001 floor on
