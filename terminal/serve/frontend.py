@@ -2034,6 +2034,9 @@ class OutputParser:
         self.recover = recover
         self.bare = False            # the call being read opened with <function= alone (no <tool_call> around it)
         self.rbare = False           # #5804: the call held in the reasoning ("rcall") opened with <function= alone
+        self._rsub = None            # the reader that streams the call held in the reasoning while it is written (see _rstream)
+        self._rsent = 0              # how much of the held call the reader has been given
+        self._rid = None             # the id its streamed start announced
         self.batch = False           # the call being finished is followed by another in the same wrapper
         self._final = False          # #4701: the turn has ended: a call held for what might follow it is decided now
         self._held = ""              # #5276/#5409: the end of a misspelt opener or a prefixed name still arriving (see _prefixed)
@@ -2338,6 +2341,38 @@ class OutputParser:
                 return k
             k = self.buf.find(THINK_END, k + 1)
         return -1
+
+    def _rstream(self, upto: int | None = None, final: bool = False) -> list[Event]:
+        """A call the model writes inside its thinking is held whole (it is a call only if the turn shows it was an act), so a
+        client saw nothing while a long call was written and then the whole of it at once.  A second reader is given the held
+        text as it arrives, exactly as an answer's call is read, and its "tool_start" / "tool_args" events go out at once: the
+        client watches the call being written, and the final "tool_call" (with the same id) closes it when the turn confirms it.
+        A held call that turns out to be a quote stays announced and unfinished, as a call cut off in the answer does (#211)."""
+        if not (self.stream_tools and self.schemas):
+            return []
+        if self._rsub is None:
+            self._rsub = OutputParser(thinking=False, tools=list(self.schemas.values()), stream_tools=True, recover=self.recover,
+                                      declared_only=self.declared_only, deferred=self.deferred)
+            self._rsent = 0
+        end = len(self.buf) if upto is None else upto
+        new = self.buf[self._rsent:end]
+        self._rsent = max(self._rsent, end)
+        out = []
+        events = self._rsub.feed(new) if new else []
+        if self._rsub.scall is not None:
+            self._rid = self._rsub.scall.id
+        if upto is not None or final:           # the call is whole: the reader closes it, which sends the held parameters
+            events += self._rsub.finish()
+        for ev in events:
+            if ev.kind in ("tool_start", "tool_args"):
+                out.append(ev)
+        return out
+
+    def _rdone(self, call=None) -> None:
+        """The held call is settled (or abandoned): the call keeps the id its streamed start announced, and the reader is dropped."""
+        if call is not None and self._rid is not None:
+            call.id = self._rid
+        self._rsub, self._rsent, self._rid = None, 0, None
 
     def _release(self, deliver: bool) -> list[Event]:
         """Settle the calls waiting in self.pending: events for real calls, or all of it back as reasoning text."""
@@ -2769,6 +2804,7 @@ class OutputParser:
                     end, drop = f, 0
                 if self.rbare:
                     end, drop = f, 0                 # ... it ends at its own `</function>`
+                out += self._rstream(lead + end + drop if end >= 0 and (think < 0 or think >= end) else None)
                 if end >= 0 and (think < 0 or think >= end):
                     call = None
                     try:
@@ -2780,6 +2816,7 @@ class OutputParser:
                     except ValueError:
                         pass
                     raw = self.buf[:lead + end + drop]
+                    self._rdone(call)
                     if call is not None or self.pending:
                         self.pending.append([raw, call])    # settled by what follows it (see __init__)
                     else:
@@ -2787,11 +2824,13 @@ class OutputParser:
                     self.buf = body[end + drop:]
                     self.state, self.rbare = "reasoning", False
                 elif think >= 0:                     # the thinking ended inside it: it never was a call
+                    self._rdone()
                     out += self._release(False)
                     out.append(Event("reasoning", self._track(self.buf[:lead + think])))
                     self.buf = body[think:]
                     self.state, self.rbare = "reasoning", False
                 elif len(body) > RCALL_MAX:          # a tag in the prose that never closes: stop holding the thinking back
+                    self._rdone()
                     out += self._release(False)
                     out.append(Event("reasoning", self._track(self.buf)))
                     self.buf = ""
@@ -3172,6 +3211,8 @@ class OutputParser:
             out += self.feed("")
         # The final feed may compact a still-incomplete streamed call again.
         self._restore_scan_body()
+        if self.state == "rcall":
+            out += self._rstream(final=True)    # the end of the output: what the held call has so far is streamed too
         if self.state == "rcall" and reason in (None, "stop"):
             # #4427: a call in the reasoning whose `</function>` is the end of the output (the `</tool_call>` left out)
             # is as whole as one in the answer: it waits for the turn's end like the others
@@ -3183,6 +3224,7 @@ class OutputParser:
                 try:
                     call = parse_tool_call(body[:f], self.schemas.get(name), self.notes, recover=self.recover)
                     call.name = name
+                    self._rdone(call)
                     self.pending.append([self.buf, call])
                     self.buf, self.state, self.rbare = "", "reasoning", False
                 except ValueError:
