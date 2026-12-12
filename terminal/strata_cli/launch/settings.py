@@ -182,6 +182,8 @@ class LaunchSettings:
     drafting: str | None = None                # None = Auto (recommended): the table in strata_control/drafting.py; mtp | dflash2 | off choose one. Saved in the launch config
     draft_vocab: str | None = None              # setup's token subset for the MTP/DFlash2 draft head
     split_engine: str | None = None            # None = auto (the all-cards split engine runs by itself where it is supported); on | off. Saved in the preset and the launch config
+    chat_template_file: str | None = None      # a Jinja chat template file used instead of the model's own (llama.cpp's --chat-template-file); written into the launch config
+    chat_template: str | None = None           # the template text itself (llama.cpp's --chat-template)
     thinking: str | None = None                # Ling-3.2-Air: on | off (None = the model's default, off: it answers at once; a request can ask the other way)
     tier: str | None = None                    # Ling-3.2-Air: auto | A | B | C (None = auto: Strata chooses from video memory, RAM and disk)
     vram_budget: float | None = None           # Ling-3.2-Air: GiB of the card the engine may use (None = what is free)
@@ -751,6 +753,11 @@ def flags_text(s: LaunchSettings, *, preset: str | None = None) -> str:
             parts.append(f"--draft-vocab {s.draft_vocab}")
         if s.split_engine:
             parts.append(f"--split-engine {s.split_engine}")
+        if s.chat_template_file:
+            parts.append(f'--chat-template-file "{s.chat_template_file}"')
+        if s.chat_template:
+            import shlex
+            parts.append(f"--chat-template {shlex.quote(s.chat_template)}")
         if s.thinking:
             parts.append(f"--thinking {s.thinking}")
         if s.effort:

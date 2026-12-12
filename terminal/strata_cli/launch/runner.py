@@ -845,6 +845,10 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
         cfg["drafting"] = chosen
     if s.split_engine:                                       # strata_control/split_engine.py: read by apply_split_engine; "off" survives every update
         cfg["split_engine"] = s.split_engine
+    if s.chat_template_file:                                 # serve/server.py custom_chat_template: the person's template instead of the model's own
+        cfg["chat_template_file"] = s.chat_template_file
+    if s.chat_template:
+        cfg["chat_template"] = s.chat_template
     cfg.setdefault("exe", "component:strata-engine")
     cfg["open_browser"] = False                              # strata launch never opens a browser by itself (only `--open` does, after the start)
     if isinstance(cfg.get("args"), list):

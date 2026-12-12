@@ -65,7 +65,8 @@ _LATE_SYSTEM_BEFORE_SKIP = (r"""{%- if loop.index0 >= num_sys and (message.role 
 class ChatTemplate:
     """The model's chat template, rendered with the same Jinja settings as transformers' apply_chat_template."""
 
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path | None = None, source: str | None = None):
+        """The template in the file `path`, or, when `source` is given, that text (`--chat-template`)."""
         def raise_exception(message):
             raise TemplateRequestError(message)
 
@@ -76,7 +77,7 @@ class ChatTemplate:
                                             extensions=["jinja2.ext.loopcontrols", _GenerationExtension])
         env.filters["tojson"] = tojson
         env.globals["raise_exception"] = raise_exception
-        self.source = Path(path).read_text(encoding="utf-8")
+        self.source = source if source is not None else Path(path).read_text(encoding="utf-8")
         self._is_hy4 = "<tool_calls{}>" in self.source or "<\uff5creasoning_mode" in self.source
         self._is_inkling2 = "<|content_invoke_tool_json|>" in self.source or "tool_declare<|content_xml|>" in self.source
         from serve import toolformat as _toolformat

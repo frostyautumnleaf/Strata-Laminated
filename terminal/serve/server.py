@@ -9900,6 +9900,45 @@ def apply_vision_defaults(cfg: dict) -> dict:
     return cfg
 
 
+def custom_chat_template(a, cfg: dict, env) -> "ChatTemplate | None":
+    """The chat template the person asked for in place of the model's own, or None when none was asked for.  In order: --chat-template-file,
+    --chat-template, the run config's chat_template_file, chat_template, then $STRATA_CHAT_TEMPLATE_FILE.  Refused at the start, in words,
+    when the file is missing, is not Jinja, or does not render a plain chat: a template that fails only on the first request is found out
+    by the person's first message.  llama.cpp's built-in names (chatml ...) are not templates here."""
+    cfg = cfg if isinstance(cfg, dict) else {}
+    asked = (("--chat-template-file", "file", getattr(a, "chat_template_file", None)),
+             ("--chat-template", "text", getattr(a, "chat_template", None)),
+             ("chat_template_file in the config", "file", cfg.get("chat_template_file")),
+             ("chat_template in the config", "text", cfg.get("chat_template")),
+             ("$STRATA_CHAT_TEMPLATE_FILE", "file", env.get("STRATA_CHAT_TEMPLATE_FILE")))
+    for name, kind, value in asked:
+        if value is None or not str(value).strip():
+            continue
+        value = str(value)
+        try:
+            if kind == "file":
+                path = Path(os.path.expanduser(value.strip()))
+                if not path.is_file():
+                    raise SystemExit(f"[strata] {name}: {path} is not a file")
+                text = path.read_bytes().decode("utf-8-sig")
+                where = str(path)
+            else:
+                text = value
+                where = "the text given"
+                if "{%" not in text and "{{" not in text:
+                    raise SystemExit(f"[strata] {name}: {value.strip()[:40]!r} is not a Jinja template. llama.cpp's built-in template names "
+                                     "(chatml, llama3 ...) are not known here: give the template text, or a file with --chat-template-file")
+            template = ChatTemplate(source=text)
+            template.render([{"role": "user", "content": "hi"}])      # a plain chat must render, or every request would fail
+        except SystemExit:
+            raise
+        except Exception as e:                                         # noqa: BLE001  (jinja2 syntax, TemplateRequestError, anything a template can raise)
+            raise SystemExit(f"[strata] {name}: the chat template does not work: {str(e)[:300]}") from None
+        print(f"[strata] chat template: {where} ({len(text)} characters), instead of the model's own", flush=True)
+        return template
+    return None
+
+
 def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> int:
     """Serve until stopped. For as long as it runs this server holds the shared activity lease of the runtime folder (the same one `strata serve` and
     a runtime host take), so `strata update` and a calibration run see an engine that was started by running this file directly - the desktop app's
@@ -10128,6 +10167,13 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                                   "(\"0,2\"; also \"gpu\" in the config)")
     ap.add_argument("--tokenizer", default=str(ROOT / "pack/full/tokenizer"),
                     help="pack tokenizer directory (falls back to a byte tokenizer if absent)")
+    ap.add_argument("--chat-template-file", metavar="FILE",
+                    help="use the chat template (Jinja) in this file instead of the model's own, as llama.cpp's --chat-template-file does "
+                         "(also \"chat_template_file\" in the config, or $STRATA_CHAT_TEMPLATE_FILE)")
+    ap.add_argument("--chat-template", metavar="JINJA",
+                    help="use this chat template text (Jinja) instead of the model's own, as llama.cpp's --chat-template does; "
+                         "llama.cpp's built-in names (chatml, llama3 ...) are not known here: give the template itself or a file "
+                         "(also \"chat_template\" in the config)")
     ap.add_argument("--open", action="store_true", help="open the local page in the browser once the model is ready")
     ap.add_argument("--fit-max-tokens", action="store_true",
                     help="clamp max_tokens to the remaining context instead of rejecting the request "
@@ -10446,9 +10492,13 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             "Thinking about it.</think>\n\nHello from the mock engine."],
             cycle=getattr(a, "script_cycle", False),
             delay_s=getattr(a, "script_delay", 0.0) or 0.0), None, {}
-    # the model's own chat template (exported with its tokenizer), else the original model's
+    # the template the person named (--chat-template-file, --chat-template, the config, $STRATA_CHAT_TEMPLATE_FILE), else the model's own
+    # (exported with its tokenizer), else the original model's
     tpl = tpath / "chat_template.jinja"
-    svc = Service(engine, tok, ChatTemplate(tpl if tpl.exists() else ROOT / "serve/chat_template.jinja"),
+    template = custom_chat_template(a, cfg if a.engine == "strata" else {}, os.environ)
+    if template is None:
+        template = ChatTemplate(tpl if tpl.exists() else ROOT / "serve/chat_template.jinja")
+    svc = Service(engine, tok, template,
                   model_name=default_model_name(cfg), vision=vision,
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=a.fit_max_tokens or (not a.no_fit_max_tokens and cfg.get("fit_max_tokens") is not False))

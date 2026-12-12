@@ -161,6 +161,12 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
                    help="NVIDIA, two or more cards: the engine that splits every layer across the cards (faster answers). auto (the default) uses it by itself "
                         "where it is supported and starts the normal layer split everywhere else; on asks for it and says in one line why it cannot run; "
                         "off never uses it. Your choice is saved with the preset")
+    g.add_argument("--chat-template-file", metavar="FILE",
+                   help="use the chat template (Jinja) in this file instead of the model's own, as llama.cpp's --chat-template-file does. "
+                        "Strata refuses to start, with the reason, when the file is not there or is not a template that renders a chat")
+    g.add_argument("--chat-template", metavar="JINJA",
+                   help="use this chat template text (Jinja) instead of the model's own, as llama.cpp's --chat-template does. "
+                        "llama.cpp's built-in names (chatml, llama3 ...) are not known here: give the text or a file")
     g.add_argument("--thinking", type=_choice("a thinking setting", S.THINKING_MODES), metavar="on|off",
                    help="Ling-3.2-Air only (Qwen4-35B-A3B: same as --effort high | off): whether it thinks before it answers. off (the default for Ling) answers at once; on shows its thinking as reasoning_content first. "
                         "A request can still ask the other way (enable_thinking or reasoning_effort)")
@@ -381,6 +387,11 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
         s.draft_vocab = a.draft_vocab
     if getattr(a, "split_engine", None):
         s.split_engine = a.split_engine
+    if getattr(a, "chat_template_file", None):
+        import os
+        s.chat_template_file = os.path.abspath(os.path.expanduser(a.chat_template_file))     # the server starts in another folder
+    if getattr(a, "chat_template", None):
+        s.chat_template = a.chat_template
     if getattr(a, "thinking", None):                         # Ling-3.2-Air (strata_control/ling32_family.py): the chat template's thinking switch, serve's default
         s.thinking = a.thinking
     if getattr(a, "effort", None):                           # Qwen4-35B-A3B: the thinking effort (strata_control/qwen4_family.py EFFORTS)
@@ -1076,7 +1087,7 @@ def run_launch(a: argparse.Namespace) -> int:
         if not machine:
             _interrupted_move_notice()
         have_choices = bool(a.preset or a.family or a.model or a.model_path or a.context or a.vision or a.parallel or a.access or a.tune or a.drafting or a.draft_vocab or
-                            getattr(a, "split_engine", None))
+                            getattr(a, "split_engine", None) or getattr(a, "chat_template_file", None) or getattr(a, "chat_template", None))
         interactive = sys.stdin.isatty() and sys.stdout.isatty() and not a.no_tui and not machine and not a.plan
         plain_questions = False
         no_screens_package = None

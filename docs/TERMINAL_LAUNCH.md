@@ -99,6 +99,7 @@ strata launch --show-key
 | `--drafting auto\|mtp\|dflash2\|off` | Which drafter guesses ahead. `dflash2` is for Qwen3.8-Flash-Next only and downloads its drafter once (0.34 GB for the models that have a tuned drafter, 0.52 GB on Intel Arc, else 1.2 GB). If it cannot run, MTP is used and the start says why. |
 | `--gpu LIST`, `--gpu-roles LIST` | Which cards to use, and a role per card. |
 | `--tune quick\|thorough\|skip`, `--tune-allow-small`, `--retune` | Tuning. `--retune` measures again; a model tuned before for the same choices on this computer reuses the stored result. |
+| `--chat-template-file FILE`, `--chat-template JINJA` | A chat template (Jinja) used instead of the model's own, as in llama.cpp. The server refuses to start, with the reason, when the file is not there or the template cannot render a plain chat. llama.cpp's built-in names (`chatml`, `llama3`) are not known: give the text or a file. Also `chat_template_file` and `chat_template` in the run config, and `STRATA_CHAT_TEMPLATE_FILE` for `serve/server.py`. Saved with a preset. |
 | `--set KEY=VALUE` | An advanced engine setting or `STRATA_*` variable (repeatable). Unknown names get a warning. |
 | `--pool-cores LIST` | Experimental: pin CPU workers to these logical processors, for example `2-14:2` ([DETAILS.md](DETAILS.md)). |
 | `--access local\|lan\|cloudflare\|tailscale`, `--port N` | Who can reach the server. |
