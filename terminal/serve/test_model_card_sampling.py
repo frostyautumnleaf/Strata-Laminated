@@ -129,6 +129,23 @@ class ModelCardSampling(unittest.TestCase):
         self.svc.shared = {"temperature": 0}                             # the shared Chat settings
         self.assertNotIn("penalty_present", self.keys())
 
+    def test_the_penalties_an_app_sends_as_off_stay_off_whatever_the_card_says(self):
+        """Autumn Natter sends repeat_penalty 1.0 (off) and presence_penalty 0.0 (off) with every request.  They are the engine's own
+        "off": the card's presence_penalty 1.5 (non-thinking, Qwen3.6) must not replace them, and no penalty key reaches the engine."""
+        natter = {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0.0, "repeat_penalty": 1.0, "presence_penalty": 0.0}
+        for arch in ("qwen4exp", "qwen4exp_q4_lite", "qwen35moe"):
+            for effort in (None, "none"):
+                with self.subTest(arch=arch, thinking=effort is None):
+                    self.svc.model_arch = arch
+                    body = dict(natter) if effort is None else {**natter, "reasoning_effort": effort}
+                    k = self.keys(**body)
+                    self.assertNotIn("penalty", k)
+                    self.assertNotIn("penalty", StrataEngine.sampling_keys(self.engine.sampling, q4s=True), "the Qwen4 engine's keys too")
+                    self.assertEqual(self.engine.sampling.get("presence_penalty"), 0.0)
+                    self.assertEqual(self.engine.sampling.get("repetition_penalty"), 1.0)
+        self.svc.model_arch = "qwen4exp"
+        self.assertIn("penalty_present=1.5", self.keys(reasoning_effort="none"), "a request that names no penalty still gets the card's")
+
     def test_asks_greedy(self):
         self.assertTrue(asks_greedy({"temperature": 0}))
         self.assertTrue(asks_greedy({}, {"temperature": 0.0}))
