@@ -25,6 +25,15 @@ inline double pcie_pool_k(double r, bool k_rule) {
     return 0.8 + (r - 12.0) / 18.0 * (1.85 - 0.8);
 }
 
+/// A fast link (an x16 PCIe 4 / 5 slot: >= 20 GB/s) beside a pool of at most 40 GB/s of expert bytes (up to ~10 workers) keeps at least the 0.55 that the link-only
+/// rule gave before PcieAuto.  Measured (RTX 5070 Ti, x16 PCIe 4 at 28.4 GB/s, Ryzen 7 5800X with 7 workers = 32 GB/s, Qwen4-35B-A3B UD-Q4_K_XL, 24K and 48K
+/// prompts, decode tokens/s): fixed 0.15 104 / 144, 0.37 119 / 155, 0.45 124 / 152, 0.55 132 / 157, 0.65 132 / 158, 0.80 129 / 153; the refinement's own 0.30-0.35
+/// (k 1.85) 117 / 141, so the floor is +12% there.  Its k was fitted on PCIe 3 cards (RTX 3060, P100, A4000; link 12 GB/s), which this leaves alone: below 20 GB/s the
+/// rule is unchanged, and so it is beside a strong pool (R > 40).  STRATA_PCIE_FAST_FLOOR=0 turns the floor off.  0 when it does not apply.
+inline double pcie_share_floor(double link, double r, bool k_rule, bool enabled) {
+    return (enabled && k_rule && link >= 20.0 && r > 0.0 && r <= 40.0) ? 0.55 : 0.0;
+}
+
 /// The share for a link of `link` GB/s against a pool of `r` GB/s, rounded to 0.05, between 0.10 and `ceiling`.
 inline double pcie_share_for(double link, double r, double ceiling, bool k_rule) {
     const double raw = link / (link + pcie_pool_k(r, k_rule) * r);

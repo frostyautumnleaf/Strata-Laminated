@@ -3023,7 +3023,15 @@ static bool pcie_auto_split_ok() {
 double g_last_h2d_gbps = -1.0;   // the last probe's reading, for the prompt planner (#2824)
 double probe_pcie_h2d_gbps(std::string* samples = nullptr) {
     constexpr size_t kBytes = 256ull << 20;
-    constexpr int kBursts = 4;
+    // A link that was idle is in a low-power state (nvidia-smi shows pcie.link.gen.current 1 at idle, 4 under load) and takes a few
+    // hundred milliseconds of traffic to train back up.  Four bursts right after an idle spell read 3.6 3.6 3.6 6.9 GB/s on an x16
+    // PCIe 4 link (28 GB/s when warm), and that low figure then set the PCIe share of the whole server's life (pcie_frac 0.19 where
+    // 0.55 is right, and PcieAuto's refinement starts from the same number).  So the bursts go on until the link has settled: at least 4,
+    // at most 2 s, and stopping once the last two readings agree within 10%, the last is within 10% of the best and the link has carried
+    // traffic for 0.6 s (the climb out of the idle state took up to ~0.3 s here, six or seven bursts at the idle speed, so four equal
+    // readings in a row can still be the idle state).  A link that is slow all the time (x1, x4, an adapter) reaches the 2 s cap.
+    constexpr int kMinBursts = 4, kMaxBursts = 64;
+    constexpr double kMinSeconds = 0.6, kMaxSeconds = 2.0;
     void* h = nullptr;
     void* d = nullptr;
     if (cudaMallocHost(&h, kBytes) != cudaSuccess) return -1.0;
@@ -3033,43 +3041,53 @@ double probe_pcie_h2d_gbps(std::string* samples = nullptr) {
     }
     std::memset(h, 0, kBytes);   // fault the pages in before timing
     cudaMemcpyAsync(d, h, kBytes, cudaMemcpyHostToDevice);   // warmup: context up, copy engine primed
-    float ms[kBursts] = {};
+    std::vector<double> reading;   // GB/s of each burst, in order
+    bool ok = true;
+    const Clock::time_point t_start = Clock::now();
+    auto settled = [&]() {
+        const size_t n = reading.size();
+        if (n < (size_t) kMinBursts || std::chrono::duration<double>(Clock::now() - t_start).count() < kMinSeconds) return false;
+        const double best = *std::max_element(reading.begin(), reading.end());
+        const double x = reading[n - 1], y = reading[n - 2];
+        return x > 0.0 && y > 0.0 && std::fabs(x - y) <= 0.10 * std::max(x, y) && x >= 0.90 * best;
+    };
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
     // Windows HIP: the events do not bracket the copies there (an RX 6800 read 3,300-26,000 GB/s, so every link kept
     // the x16 share), so each burst is timed on the host between two synchronizes: 256 MiB takes ~10 ms, so the
     // synchronize around it hardly matters
-    bool ok = cudaDeviceSynchronize() == cudaSuccess;
-    for (int b = 0; b < kBursts && ok; ++b) {
+    ok = cudaDeviceSynchronize() == cudaSuccess;
+    for (int b = 0; b < kMaxBursts && ok; ++b) {
         const Clock::time_point t0 = Clock::now();
         cudaMemcpyAsync(d, h, kBytes, cudaMemcpyHostToDevice);
         ok = cudaDeviceSynchronize() == cudaSuccess;
-        ms[b] = (float) std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        reading.push_back(ms > 0.01 ? (double) kBytes / (ms * 1e-3) / 1e9 : -1.0);
+        if (settled() || std::chrono::duration<double>(Clock::now() - t_start).count() > kMaxSeconds) break;
     }
 #else
-    // the bursts run back to back on the stream, an event between each two
-    cudaEvent_t ev[kBursts + 1];
-    int n_ev = 0;
-    while (n_ev <= kBursts && cudaEventCreate(&ev[n_ev]) == cudaSuccess) ++n_ev;
-    bool ok = n_ev == kBursts + 1;
-    if (ok) {
-        cudaEventRecord(ev[0]);
-        for (int b = 0; b < kBursts; ++b) {
-            cudaMemcpyAsync(d, h, kBytes, cudaMemcpyHostToDevice);
-            cudaEventRecord(ev[b + 1]);
-        }
-        ok = cudaEventSynchronize(ev[kBursts]) == cudaSuccess;
-        for (int b = 0; b < kBursts && ok; ++b) ok = cudaEventElapsedTime(&ms[b], ev[b], ev[b + 1]) == cudaSuccess;
+    cudaEvent_t e0 = nullptr, e1 = nullptr;
+    ok = cudaEventCreate(&e0) == cudaSuccess && cudaEventCreate(&e1) == cudaSuccess;
+    for (int b = 0; b < kMaxBursts && ok; ++b) {
+        float ms = 0.f;
+        cudaEventRecord(e0);
+        cudaMemcpyAsync(d, h, kBytes, cudaMemcpyHostToDevice);
+        cudaEventRecord(e1);
+        ok = cudaEventSynchronize(e1) == cudaSuccess && cudaEventElapsedTime(&ms, e0, e1) == cudaSuccess;
+        if (!ok) break;
+        reading.push_back(ms > 0.01f ? (double) kBytes / ((double) ms * 1e-3) / 1e9 : -1.0);
+        if (settled() || std::chrono::duration<double>(Clock::now() - t_start).count() > kMaxSeconds) break;
     }
-    for (int i = 0; i < n_ev; ++i) cudaEventDestroy(ev[i]);
+    if (e0 != nullptr) cudaEventDestroy(e0);
+    if (e1 != nullptr) cudaEventDestroy(e1);
 #endif
     double bw = -1.0;
     if (samples != nullptr) samples->clear();
-    for (int b = 0; b < kBursts && ok; ++b) {
-        const double s = ms[b] > 0.01f ? (double) kBytes / (ms[b] * 1e-3) / 1e9 : -1.0;
-        bw = std::max(bw, s);
+    for (size_t b = 0; b < reading.size() && ok; ++b) {
+        const double v = reading[b];
+        bw = std::max(bw, v);
         if (samples != nullptr) {
             char buf[32];
-            std::snprintf(buf, sizeof(buf), "%s%.1f", b == 0 ? "" : " ", s);
+            std::snprintf(buf, sizeof(buf), "%s%.1f", b == 0 ? "" : " ", v);
             *samples += buf;
         }
     }
@@ -3199,9 +3217,20 @@ static double pcie_share_max() {
     static const double v = strata::pcie_share_ceiling(spill_discrete_gpu(), strata::qwen_defaults_026(), std::getenv("STRATA_PCIE_SHARE_MAX"));
     return v;
 }
-static double pcie_pool_k(double r) {
+static bool pcie_k_rule_on() {
     static const bool on = strata::pcie_k_rule_default(spill_discrete_gpu(), strata::qwen_defaults_026(), std::getenv("STRATA_PCIE_K_RULE"));
-    return strata::pcie_pool_k(r, on);
+    return on;
+}
+static double pcie_pool_k(double r) { return strata::pcie_pool_k(r, pcie_k_rule_on()); }
+/// The fast-link floor of strata/core/pcie_share_rule.hpp (NVIDIA builds; the HIP and the 026 rules keep the formula alone).
+static double pcie_fast_floor(double link, double r) {
+#if defined(STRATA_USE_HIP)
+    (void) link; (void) r;
+    return 0.0;
+#else
+    static const bool on = [] { const char* e = std::getenv("STRATA_PCIE_FAST_FLOOR"); return e == nullptr || e[0] != '0'; }();
+    return strata::pcie_share_floor(link, r, pcie_k_rule_on(), on);
+#endif
 }
 
 // 0.1.42, CUDA single-GPU serve, no --pcie-frac: the share refined from what the CPU pool measures in the first decode
@@ -3240,7 +3269,7 @@ struct PcieAuto {
         if (++updates >= 3) on = false;
         if (!(tc > 1.0) || !(blob_bytes > 0.0) || !(link_gbps > 0.0)) return -1.0;
         const double r = blob_bytes / (tc * 1e-6) / 1e9;
-        const double f = std::min(pcie_share_max(), std::max(0.10, std::round(link_gbps / (link_gbps + pcie_pool_k(r) * r) * 20.0) / 20.0));
+        const double f = std::min(pcie_share_max(), std::max({0.10, pcie_fast_floor(link_gbps, r), std::round(link_gbps / (link_gbps + pcie_pool_k(r) * r) * 20.0) / 20.0}));
         *tc_us = tc;
         *rate = r;
         return std::fabs(f - cur) < 0.025 ? -1.0 : f;
@@ -16176,7 +16205,7 @@ int main(int argc, char** argv) {
 #endif
             if (new_start) {
                 const double r = std::min(65.0, 4.0 * (double) pool.workers());
-                const double f0 = std::min(pcie_share_max(), std::max(0.10, std::round(o.pcie_probe_gbps / (o.pcie_probe_gbps + pcie_pool_k(r) * r) * 20.0) / 20.0));
+                const double f0 = std::min(pcie_share_max(), std::max({0.10, pcie_fast_floor(o.pcie_probe_gbps, r), std::round(o.pcie_probe_gbps / (o.pcie_probe_gbps + pcie_pool_k(r) * r) * 20.0) / 20.0}));
                 std::fprintf(stderr, "strata serve: PCIe share: start %.2f from %d pool workers (assumed %.0f GB/s of expert bytes) and the %.1f GB/s link (was %.2f)\n",
                              f0, pool.workers(), r, o.pcie_probe_gbps, o.pcie_frac);
                 o.pcie_frac = f0;
@@ -16300,8 +16329,8 @@ int main(int argc, char** argv) {
             for (int st = 1; st < n_stages; ++st) {
                 GpuStage& gs = *stages[(size_t) st - 1];
                 if (!(gs.link_gbps > 0.0)) continue;
-                gs.pcie_frac = std::min(pcie_share_max(), std::max(0.10, std::round(gs.link_gbps / (gs.link_gbps +
-                                   pcie_pool_k(rate) * rate) * 20.0) / 20.0));
+                gs.pcie_frac = std::min(pcie_share_max(), std::max({0.10, pcie_fast_floor(gs.link_gbps, rate), std::round(gs.link_gbps / (gs.link_gbps +
+                                   pcie_pool_k(rate) * rate) * 20.0) / 20.0}));
                 split_drive.pcie_num[st] = num_of(gs.pcie_frac);
                 split_drive_b.pcie_num[st] = split_drive.pcie_num[st];
                 std::fprintf(stderr, "strata serve: PCIe share: stage %d (link %.1f GB/s) -> pcie_frac %.2f\n", st + 1,

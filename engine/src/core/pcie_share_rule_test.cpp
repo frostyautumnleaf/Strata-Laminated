@@ -37,6 +37,17 @@ int main() {
         const double s = pcie_share_for(50.0, r, kPcieCeilingFollow, true);
         CHECK(s >= 0.10 - 1e-9 && s <= 0.95 + 1e-9 && near(std::round(s * 20.0) / 20.0, s));
     }
+    // the fast-link floor: an x16 PCIe 4 link (28.4 GB/s) beside a 7-worker pool (32 GB/s) keeps 0.55 where k 1.85 alone gives 0.30; a PCIe 3 link, a strong pool
+    // (the RTX PRO 6000 box keeps its 0.35), the shipped rule and the off switch get no floor
+    CHECK(near(pcie_share_for(28.4, 32.0, kPcieCeilingFollow, true), 0.30));
+    CHECK(near(pcie_share_floor(28.4, 32.0, true, true), 0.55));
+    CHECK(near(pcie_share_floor(20.0, 40.0, true, true), 0.55));
+    CHECK(near(pcie_share_floor(19.9, 32.0, true, true), 0.0));
+    CHECK(near(pcie_share_floor(12.0, 20.0, true, true), 0.0));
+    CHECK(near(pcie_share_floor(28.4, 40.5, true, true), 0.0));
+    CHECK(near(pcie_share_floor(56.1, 61.2, true, true), 0.0));
+    CHECK(near(pcie_share_floor(28.4, 32.0, false, true), 0.0));
+    CHECK(near(pcie_share_floor(28.4, 32.0, true, false), 0.0));
     // defaults: a discrete card follows the pool, an integrated GPU and the master switch keep the shipped rule, an explicit value wins
     CHECK(near(pcie_share_ceiling(true, false, nullptr), 0.95));
     CHECK(near(pcie_share_ceiling(false, false, nullptr), 0.60));

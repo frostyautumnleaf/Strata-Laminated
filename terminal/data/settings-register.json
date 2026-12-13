@@ -50794,6 +50794,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PCIE_FAST_FLOOR",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 3231,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "program",
+   "note": "PcieAuto's floor of 0.55 for a fast link (>= 20 GB/s) beside a pool of at most 40 GB/s of expert bytes: +12% decode on an RTX 5070 Ti + Ryzen 7 5800X (Qwen4 UD-Q4_K_XL; the refinement's own 0.30-0.35 was slower); 0 gives the old formula back",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PCIE_FRAC_DEFAULT",
    "backends": [
     "cuda-hip",
@@ -67237,9 +67270,9 @@
    "since": "v0.2.29",
    "last_commit": "be0c00879d",
    "last_date": "2026-12-07",
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "qsa-prefill",
-   "note": "CUDA sm_80+ G=8 FP16-KV QSA prompt attention v3 with the fused gate epilogue: 1 = Ozaki, 2 = fast single FP16; unset / 0 = the released prompt_attn_kernel. Not bit-exact with fp16 KV, so opt-in on every card (it defaulted to 1). REVIEW-NV 2026-12-07 B2.",
+   "note": "CUDA sm_80+ G=8 FP16-KV QSA prompt attention v3 with the fused gate epilogue: unset / 1 = Ozaki (default again: 3.1x faster than the released prompt_attn_kernel at 32K cells and as accurate against FP64; +40% prompt tokens/s on a 107K-token Qwen4 prompt), 2 = fast single FP16 (opt-in, not accurate enough for default), 0 = the released prompt_attn_kernel. Not bit-exact with it. REVIEW-NV 2026-12-07 B2 had made it opt-in.",
    "retire_after": "",
    "retired_in": ""
   },
