@@ -7384,7 +7384,9 @@ def build_engine(gpu, vision, yes, llama, toolkit=None) -> Path:
     floor = cpu_floor(cpu_info()[1])                     # "" on an AVX2 CPU: the normal engine
     engine_ok = local and (eng / EXE).exists() and meta.get("src") == src and not new_arch and \
         (meta.get("isa_floor") or "") == floor and not stale_binary(eng / EXE)
-    vision_ok = not want_vision or ((eng / VEXE).exists() and (not local or meta.get("vision_src") == vsrc))
+    # A reader compiled for the processor alone does not do where the GPU reader is asked for: it is compiled again.
+    vision_ok = not want_vision or ((eng / VEXE).exists() and (not local or (
+        meta.get("vision_src") == vsrc and (vision != "gpu" or meta.get("vision") == "gpu"))))
     if engine_ok and vision_ok:
         ok("engine already built for this PC")
         return eng
