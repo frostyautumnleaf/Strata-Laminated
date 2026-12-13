@@ -10,6 +10,7 @@ import json
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve.frontend import ChatTemplate  # noqa: E402
@@ -84,6 +85,22 @@ class TokenRoutes(unittest.TestCase):
         n = lambda b: self.post("/v1/chat/completions/count_tokens", b)[1]["input_tokens"]
         self.assertGreater(n(longer), n(base) + 300)
         self.assertGreater(n(tooled), n(base))
+
+    def test_count_holds_the_image_tokens_of_each_picture(self):
+        picture = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+        body = {"model": "strata", "messages": [{"role": "user", "content": [picture, {"type": "text", "text": "two"}, picture]}]}
+        reader = mock.MagicMock()
+        reader.all_cached.return_value = True
+        reader.encode_all.return_value = [(Path("a"), 300), (Path("b"), 4096)]
+        with mock.patch.object(self.svc, "vision", None):
+            code, plain = self.post("/v1/chat/completions/count_tokens", body)
+        self.assertEqual((code, plain["pictures_counted"]), (200, False))
+        with mock.patch.object(self.svc, "vision", reader):
+            code, counted = self.post("/v1/chat/completions/count_tokens", body)
+        self.assertEqual((code, counted["pictures_counted"]), (200, True))
+        # each picture's one marker became as many as the reader made of it
+        pad = len(self.tok.encode("<|image_pad|>", parse_special=True))
+        self.assertEqual(counted["input_tokens"], plain["input_tokens"] + (300 + 4096 - 2) * pad)
 
     def test_an_empty_conversation_is_400(self):
         code, _ = self.post("/v1/chat/completions/count_tokens", {"model": "strata", "messages": []})

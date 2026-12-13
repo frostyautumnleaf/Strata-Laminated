@@ -4456,6 +4456,23 @@ def pre26_metal_defaults(env: dict, cfg: dict, *, platform_name: str | None = No
     return added
 
 
+# The longest a token count waits for the engine to be free to read a new picture.
+COUNT_TURN_WAIT_S = 2.0
+
+
+def picture_token_overrides(vcfg: dict, env: dict) -> None:
+    """STRATA_IMAGE_MIN_TOKENS / STRATA_IMAGE_MAX_TOKENS (a number above 0) take the place of the reader's
+    min_tokens / max_tokens: how a client that starts the server sets the size of a picture.  A least above the
+    most raises the most."""
+    for key, name in (("min_tokens", "STRATA_IMAGE_MIN_TOKENS"), ("max_tokens", "STRATA_IMAGE_MAX_TOKENS")):
+        value = str(env.get(name) or "").strip()
+        if value.isdigit() and int(value) > 0:
+            vcfg[key] = int(value)
+    least = vcfg.get("min_tokens")
+    if least and Vision.token_limit(vcfg) and Vision.token_limit(vcfg) < int(least):
+        vcfg["max_tokens"] = int(least)
+
+
 def child_env(cfg: dict, *, offline: bool = False) -> dict:
     """The engine's environment: the CUDA libraries setup installed (pip's nvidia packages, or the toolkit that
     compiled it) first on the library search path."""
@@ -6036,6 +6053,73 @@ class Service:
         return self.tok.encode(prompt, parse_special=True, plain=plain) if plain else \
             self.tok.encode(prompt, parse_special=True)
 
+    def _expand_pictures(self, ids: list[int], encoded: list) -> list[int]:
+        """One <|image_pad|> per picture becomes one per image token.  Only the markers the template writes for a
+        picture (right after <|vision_start|>) are pictures: the same text inside a message (an agent reading these
+        docs, #150) is kept as plain text, or it took a picture's place and the counts no longer matched."""
+        pad = self.tok.encode(IMAGE_PAD, parse_special=True)[0]
+        start = self.tok.encode(VISION_START, parse_special=True)[0]
+        literal = self.tok.encode(IMAGE_PAD, parse_special=False)
+        out, k = [], 0
+        for j, t in enumerate(ids):
+            if t == pad and j > 0 and ids[j - 1] == start:
+                # more pairs than pictures: text parts that cut both markers apart (the literal marks keep whole ones text)
+                if k == len(encoded):
+                    raise ValueError("the prompt and its images do not match")
+                out += [pad] * encoded[k][1]
+                k += 1
+            elif t == pad:
+                out += literal
+            else:
+                out.append(t)
+        if k != len(encoded):
+            raise ValueError("the prompt and its images do not match")
+        return out
+
+    def count_prompt(self, messages, tools, kwargs, req=None) -> tuple[int, bool]:
+        """-> (tokens, pictures_counted): the size of the prompt prepare() would build for these messages.  The
+        pictures are encoded as for the request itself (the encodes are cached, so the request reuses them), and each
+        counts for the image tokens the reader gave it.  `pictures_counted` False: the number holds one marker per
+        picture only - the engine reads the pictures itself, there is no reader, or a picture is not in the request."""
+        unread = False
+        try:
+            self._read_videos(messages, req)        # a video counts as the pictures of its frames
+        except (ValueError, OSError, RuntimeError):
+            unread = True
+        ids = self.encode_prompt(messages, tools, kwargs, store=False)
+        if unread:
+            return len(ids), False
+        images = images_of(messages)
+        if not images:
+            return len(ids), True
+        engine_reads = (self.hy4 or self.inkling or getattr(self, "ling32", False) or getattr(self, "q4s", False))
+        if (engine_reads or self.vision is None or isinstance(self.vision, Hy4FlashPictures)
+                or any(isinstance(src, str) and src.startswith(("http://", "https://", "strata-tool-media:"))
+                       for src in images)):
+            return len(ids), False
+        try:
+            cached = hasattr(self.vision, "all_cached") and self.vision.all_cached(images)
+            # A picture not read yet needs the engine idle.  A count does not queue behind an answer for that: the
+            # client may be holding up that very answer while it waits.
+            if not cached and not self.fifo.acquire(timeout=COUNT_TURN_WAIT_S):
+                return len(ids), False
+            try:
+                with (self.vision.batch() if hasattr(self.vision, "batch") else contextlib.nullcontext()):
+                    if not cached:
+                        self._vision_up()
+                    try:
+                        encoded = (self.vision.encode_all(images) if hasattr(self.vision, "encode_all")
+                                   else [self.vision.encode(src) for src in images])
+                    finally:
+                        self.last_image_at = time.time()
+            finally:
+                if not cached:
+                    self.fifo.release()
+            return len(self._expand_pictures(ids, encoded)), True
+        except (ValueError, OSError, RuntimeError) as error:
+            print(f"[strata] count_tokens: the pictures could not be counted ({error})", flush=True)
+            return len(ids), False
+
     @contextlib.contextmanager
     def _turn(self, cancel=None):
         """The engine's single turn (self.fifo) for an image encode.  #1999: a client that leaves while this request
@@ -6239,25 +6323,7 @@ class Service:
                                else [self.vision.encode(src) for src in images])
                 finally:
                     self.last_image_at = time.time()
-                # one <|image_pad|> per image -> one per image token.  Only the markers the template writes for an image
-                # (right after <|vision_start|>) are images: the same text inside a message (an agent reading these docs,
-                # #150) is kept as plain text, or it took an image's place and the counts no longer matched.
-                literal = self.tok.encode(IMAGE_PAD, parse_special=False)
-                out, k = [], 0
-                for j, t in enumerate(ids):
-                    if t == pad and j > 0 and ids[j - 1] == start:
-                        # more pairs than images: text parts that cut both markers apart (the literal marks keep whole ones text)
-                        if k == len(encoded):
-                            raise ValueError("the prompt and its images do not match")
-                        out += [pad] * encoded[k][1]
-                        k += 1
-                    elif t == pad:
-                        out += literal
-                    else:
-                        out.append(t)
-                if k != len(encoded):
-                    raise ValueError("the prompt and its images do not match")
-                ids = out
+                ids = self._expand_pictures(ids, encoded)
             ctx = self.engine.max_context
             if ctx <= 0:
                 if getattr(self.engine, "starting", False):   # #344: (re)starting, not a prompt that is too long
@@ -9370,7 +9436,7 @@ def make_handler(svc: Service):
               POST /detokenize      {"tokens": [...]}  ->  {"content": text}
               POST /apply-template  {"messages": [...], "tools": [...]}  ->  {"prompt": the text the model would read}
               POST /v1/chat/completions/count_tokens  an OpenAI chat request  ->  {"input_tokens": n}, the prompt this
-                                     server would read for it (as /v1/messages/count_tokens does for Anthropic's)
+                                     server would read for it, pictures included where "pictures_counted" is true
 
             The model does not run, and the engine is not touched."""
             tok = svc.tok
@@ -9407,7 +9473,8 @@ def make_handler(svc: Service):
                 if changed:
                     prompt, _ = unmark_think_literals(prompt, svc.literals)
                 return self._json(200, {"prompt": prompt})
-            self._json(200, {"input_tokens": len(svc.encode_prompt(messages, shown, kw, store=False))})
+            tokens, pictured = svc.count_prompt(messages, shown, kw, req)
+            self._json(200, {"input_tokens": tokens, "pictures_counted": pictured})
 
         def _count_tokens(self, req):
             """Anthropic's token count, which Claude Code asks for its context figures: the prompt this server would
@@ -10400,6 +10467,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                     for k, v in cfg["vision"].items() if not (k == "exe" and engine_component.is_reference(v))}
             if engine_component.is_reference(cfg["vision"].get("exe")):     # the engine from the component folder
                 vcfg["exe"] = _component_exe(cfg["vision"]["exe"], cfg)
+            picture_token_overrides(vcfg, env)
             pw_cap = _configured_pool_workers(cfg)
             if pw_cap is not None and not vcfg.get("threads"):              # #6497: inherit explicit CPU thread cap
                 vcfg["threads"] = pw_cap

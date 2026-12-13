@@ -69,5 +69,22 @@ class Warn(unittest.TestCase):
         v.warn_if_over_limit(93700)
 
 
+class Overrides(unittest.TestCase):
+    def test_the_variables_take_the_place_of_the_config(self):
+        cfg = {**BASE, "max_tokens": 4096}
+        server.picture_token_overrides(cfg, {"STRATA_IMAGE_MIN_TOKENS": "64", "STRATA_IMAGE_MAX_TOKENS": "1024"})
+        self.assertEqual((cfg["min_tokens"], limit_of(cfg)), (64, 1024))
+
+    def test_zero_or_nothing_leaves_the_config(self):
+        cfg = {**BASE, "max_tokens": 2048}
+        server.picture_token_overrides(cfg, {"STRATA_IMAGE_MIN_TOKENS": "0"})
+        self.assertEqual((cfg.get("min_tokens"), limit_of(cfg)), (None, 2048))
+
+    def test_a_least_above_the_most_raises_the_most(self):
+        cfg = dict(BASE)
+        server.picture_token_overrides(cfg, {"STRATA_IMAGE_MIN_TOKENS": "8192"})
+        self.assertEqual(limit_of(cfg), 8192)
+
+
 if __name__ == "__main__":
     unittest.main()
