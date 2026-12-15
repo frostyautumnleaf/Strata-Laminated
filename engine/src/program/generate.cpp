@@ -7721,28 +7721,57 @@ int main(int argc, char** argv) {
     // `cap` is net of them and this is 0 (nothing about those placements moves); CUDA0's are loaded too.
     bool carve_ok = true;
     std::map<std::pair<int64_t, int64_t>, uint64_t> carve_memo, carve_dense_memo;   // the second: the projections' share of the first
+    // The price of one range, a pure function of it (two reads of the pack's index and of the GGUF headers: ~18 ms), with its own error text.
+    auto carve_price = [&](int64_t lb, int64_t le, uint64_t& total, uint64_t& dense, std::string& e) -> bool {
+        std::set<std::string> sk = skip_base;
+        add_foreign(lb, le, sk, false);
+        total = 0;
+        dense = 0;
+        if (!strata::core::WeightTable::pool_bytes(o.pack, total, e, sk.empty() ? nullptr : &sk)) return false;
+        if (!o.native_dense_gguf.empty()) {
+            if (!strata::core::NativeDense::weight_bytes_for(o.native_dense_gguf, wt, o.native_ple_key, lb, le, dense, e)) return false;
+            total += dense;
+        }
+        return true;
+    };
     auto carve_bytes = [&](int64_t lb, int64_t le) -> uint64_t {
         if (!late_weights) return 0;
         const std::pair<int64_t, int64_t> key(lb, le);
         if (const auto it = carve_memo.find(key); it != carve_memo.end()) return it->second;
-        std::set<std::string> sk = skip_base;
-        add_foreign(lb, le, sk, false);
-        uint64_t total = 0;
-        if (!strata::core::WeightTable::pool_bytes(o.pack, total, err, sk.empty() ? nullptr : &sk)) {
+        uint64_t total = 0, dense = 0;
+        if (!carve_price(lb, le, total, dense, err)) {
             carve_ok = false;
             return 0;
         }
-        if (!o.native_dense_gguf.empty()) {
-            uint64_t dense = 0;
-            if (!strata::core::NativeDense::weight_bytes_for(o.native_dense_gguf, wt, o.native_ple_key, lb, le, dense, err)) {
-                carve_ok = false;
-                return 0;
-            }
-            total += dense;
-            carve_dense_memo.emplace(key, dense);
-        }
+        if (!o.native_dense_gguf.empty()) carve_dense_memo.emplace(key, dense);
         carve_memo.emplace(key, total);
         return total;
+    };
+    // The split search below prices every placement it tries, and a later stage's range is a new one nearly every time (about 1100 ranges
+    // on three cards, 20 s one after another).  They are priced here, side by side, into the same memo; a range that fails is left for the
+    // search to price (and fail on) as before.
+    auto carve_prewarm = [&](const std::vector<std::pair<int64_t, int64_t>>& ranges) {
+        std::vector<std::pair<int64_t, int64_t>> todo;
+        for (const auto& r : ranges)
+            if (carve_memo.find(r) == carve_memo.end()) todo.push_back(r);
+        if (!late_weights || todo.size() < 8) return;
+        struct Priced { bool ok = false; uint64_t total = 0, dense = 0; };
+        std::vector<Priced> out(todo.size());
+        std::atomic<size_t> next_range{0};
+        const unsigned nt = std::max(2u, std::min(16u, std::thread::hardware_concurrency() / 2));
+        std::vector<std::thread> workers;
+        for (unsigned t = 0; t < nt; ++t)
+            workers.emplace_back([&] {
+                std::string e;
+                for (size_t i = next_range.fetch_add(1); i < todo.size(); i = next_range.fetch_add(1))
+                    out[i].ok = carve_price(todo[i].first, todo[i].second, out[i].total, out[i].dense, e);
+            });
+        for (auto& w : workers) w.join();
+        for (size_t i = 0; i < todo.size(); ++i)
+            if (out[i].ok) {
+                if (!o.native_dense_gguf.empty()) carve_dense_memo.emplace(todo[i], out[i].dense);
+                carve_memo.emplace(todo[i], out[i].total);
+            }
     };
     // DFlash2 will draft on the last stage (its cache step takes `df2_after` out of that stage's room, below): the search plans it
     // there too.  The same conditions as that term and the DFlash2 block's refusals that are known this early.
@@ -8320,6 +8349,16 @@ int main(int argc, char** argv) {
             proportional();
         }
         };
+        if (late_weights && (ns == 2 || ns == 3)) {   // the ranges of every later stage the search will price
+            std::set<std::pair<int64_t, int64_t>> want;
+            if (ns == 2) {
+                for (int64_t k = 2; k < L; ++k) want.emplace(k, L);
+            } else {
+                for (int64_t k1 = 2; k1 + 1 < L; ++k1)
+                    for (int64_t k2 = k1 + 1; k2 < L; ++k2) { want.emplace(k1, k2); want.emplace(k2, L); }
+            }
+            carve_prewarm(std::vector<std::pair<int64_t, int64_t>>(want.begin(), want.end()));
+        }
         search();
         // ---- #1616: a stage with one or two layers holds a handful of expert slots (a 12 GB 3060: 512), and the
         // prompt chunk of every card is clamped to what the smallest cache can lend.  When the pick has such a

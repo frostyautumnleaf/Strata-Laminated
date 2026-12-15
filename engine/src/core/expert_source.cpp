@@ -6408,6 +6408,75 @@ std::string expert_gguf_file(const std::string& gguf, const strata::kernels::cpu
     const size_t cut = gguf.find_last_of("/\\");
     return (cut == std::string::npos ? std::string() : gguf.substr(0, cut + 1)) + lay.gguf_file[i];
 }
+
+#if defined(__linux__)
+// How much of each layer's expert tensors the OS file cache holds right now (mincore on a read-only mapping of each
+// shard; nothing is read or touched), and the layers in the order the readers should take them: the ones the cache holds
+// first.  A restart that read layer 0, 1, 2 ... in turn found the cache holding the LAST layers of the previous
+// read, and every read of an uncached early layer pushed the cached late ones out before the readers reached them
+// (a sequential scan of more than the cache): a warm restart read the whole arena from the drive again.  Cached
+// first, the cached layers are copied at memory speed before anything evicts them and only the rest comes from the drive.
+// The order changes nothing about what lands where (each layer goes to its own place in the arena).
+// STRATA_ARENA_CACHED_FIRST=0 keeps the layer order.  Any failure keeps it too.
+void order_layers_cached_first(const std::string& gguf, const strata::kernels::cpu::ExpertLayout& lay,
+                               std::vector<int64_t>& order) {
+    static const bool off = [] { const char* v = std::getenv("STRATA_ARENA_CACHED_FIRST"); return v != nullptr && v[0] == '0'; }();
+    if (off || lay.n_layers <= 1) return;
+    struct Map { void* p = MAP_FAILED; size_t n = 0; };
+    std::map<std::string, Map> maps;
+    auto unmap_all = [&maps] { for (auto& kv : maps) if (kv.second.p != MAP_FAILED) munmap(kv.second.p, kv.second.n); };
+    const long page_l = sysconf(_SC_PAGESIZE);
+    const uint64_t page = page_l > 0 ? (uint64_t) page_l : 4096;
+    std::vector<double> frac((size_t) lay.n_layers, 0.0);
+    uint64_t cached_total = 0, all_total = 0;
+    std::vector<unsigned char> vec;
+    for (int64_t l = 0; l < lay.n_layers; ++l) {
+        const auto& fm = lay.fmt[(size_t) l];
+        const uint64_t blob = lay.bytes[(size_t) l];
+        const uint64_t per[3] = {fm.up_off, fm.up_off, blob - fm.down_off};
+        uint64_t have = 0, total = 0;
+        for (int r = 0; r < 3; ++r) {
+            const std::string name = expert_gguf_file(gguf, lay, l, r);
+            auto it = maps.find(name);
+            if (it == maps.end()) {
+                Map m;
+                const int fd = ::open(name.c_str(), O_RDONLY | O_CLOEXEC);
+                if (fd >= 0) {
+                    struct stat sb;
+                    if (fstat(fd, &sb) == 0 && sb.st_size > 0) {
+                        m.n = (size_t) sb.st_size;
+                        m.p = mmap(nullptr, m.n, PROT_READ, MAP_SHARED, fd, 0);
+                    }
+                    ::close(fd);
+                }
+                it = maps.emplace(name, m).first;
+            }
+            const Map& m = it->second;
+            const uint64_t src = lay.gguf_off[(size_t) (3 * l + r)];
+            const uint64_t len = per[r] * (uint64_t) lay.n_expert;
+            total += len;
+            if (m.p == MAP_FAILED || src + len > m.n) { unmap_all(); return; }   // not what was expected: the plain order
+            const uint64_t a = src / page * page, b = (src + len + page - 1) / page * page;
+            vec.assign((size_t) ((b - a) / page), 0);
+            if (mincore((uint8_t*) m.p + a, (size_t) (b - a), vec.data()) != 0) { unmap_all(); return; }
+            uint64_t pages = 0;
+            for (unsigned char c : vec) pages += (c & 1u);
+            have += std::min<uint64_t>(len, pages * page);
+        }
+        frac[(size_t) l] = total > 0 ? (double) have / (double) total : 0.0;
+        cached_total += have;
+        all_total += total;
+    }
+    unmap_all();
+    std::stable_sort(order.begin(), order.end(), [&frac](int64_t x, int64_t y) { return frac[(size_t) x] > frac[(size_t) y]; });
+    int64_t whole = 0;
+    for (double f : frac) whole += f > 0.95 ? 1 : 0;
+    std::fprintf(stderr, "strata generate: expert files: %.1f of %.1f GiB are in the file cache (%lld of %lld layers whole); "
+                         "those layers are read first (STRATA_ARENA_CACHED_FIRST=0 keeps the layer order)\n",
+                 (double) cached_total / 1073741824.0, (double) all_total / 1073741824.0, (long long) whole, (long long) lay.n_layers);
+}
+#endif
+
 }  // namespace
 
 void ExpertSource::record_inputs(const std::string& pack_experts, const std::string& gguf,
@@ -6616,6 +6685,32 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
     const auto t0 = std::chrono::steady_clock::now();
     std::atomic<int64_t> next{0};
     std::atomic<bool> bad{false};
+    std::vector<int64_t> order((size_t) lay.n_layers);   // the layers in the order the readers take them
+    for (int64_t i = 0; i < lay.n_layers; ++i) order[(size_t) i] = i;
+#if defined(__linux__)
+    order_layers_cached_first(gguf, lay, order);
+#endif
+    // The next layer for a reader: the first of `order` that nobody took and whose registration (a PinnedArena registering its
+    // slices meanwhile) is done.  With the cache order the cached layers may be the late ones, which the registration reaches last.
+    std::mutex pick_mu;
+    std::vector<char> taken((size_t) lay.n_layers, 0);
+    auto pick_layer = [&]() -> int64_t {
+        for (;;) {
+            {
+                std::lock_guard<std::mutex> g(pick_mu);
+                bool left = false;
+                for (int64_t k = 0; k < lay.n_layers; ++k) {
+                    const int64_t l = order[(size_t) k];
+                    if (taken[(size_t) l]) continue;
+                    left = true;
+                    if (ready == nullptr || ready->load(std::memory_order_acquire) > l + 1) { taken[(size_t) l] = 1; return l; }
+                }
+                if (!left) return -1;
+            }
+            if (bad) return -1;
+            std::this_thread::yield();
+        }
+    };
 #if defined(_WIN32)
     if (unbuffered) {
         uint64_t max_chunk = 0;
@@ -6717,8 +6812,9 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
         std::string open_name;
         std::vector<uint8_t> buf;
         for (;;) {
-            const int64_t l = next.fetch_add(1);
-            if (l >= lay.n_layers || bad) break;
+            if (bad) break;
+            const int64_t l = pick_layer();
+            if (l < 0) break;
             wait_ready(l);
             const auto& fm = lay.fmt[(size_t) l];
             const uint64_t blob = lay.bytes[(size_t) l];
@@ -7076,7 +7172,12 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     const bool deferred = !by_need && max_pinned_bytes == 0 && arena_pin_cap_gib() == -1 && shared_arena_file.empty() &&
                           (defer_env != nullptr && defer_env[0] != 0 && defer_env[0] != '0');
 #else
-    const bool deferred = false;
+    // Linux: the whole arena was registered (pinned) BEFORE the first byte was read: 43 s of a start with 102 GiB of experts, with the
+    // drive idle.  Registered per layer on a thread ahead of the readers, that time hides behind the read (the drive is the slower).
+    // STRATA_DEFERRED_REGISTER=0 keeps the whole-arena pin.
+    const char* defer_env = std::getenv("STRATA_DEFERRED_REGISTER");
+    const bool deferred = !by_need && max_pinned_bytes == 0 && arena_pin_cap_gib() == -1 && shared_arena_file.empty() &&
+                          !(defer_env != nullptr && defer_env[0] == '0');
 #endif
     PinnedArena* a = by_need ? new PinnedArena(arena_bytes + (uint64_t) blob, PinnedArena::ByNeed{}, need_ranges,
                                                max_pinned_bytes, shared_arena_file, pack_hash)
