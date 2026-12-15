@@ -12,6 +12,7 @@ import json
 import struct
 import sys
 import tempfile
+import os
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -28,6 +29,21 @@ from strata_control.profiles import ProfileError             # noqa: E402
 from tests.terminal.strata_fixtures import hy4_strata, inkling_strata, synthetic_strata   # noqa: E402
 from tests.terminal.test_inkling_gguf_import import make_inkling_gguf, write_fake_o200k_files   # noqa: E402
 from tests.terminal.test_models import gguf_fixture          # noqa: E402
+
+
+
+_VERIFY_WAS = os.environ.get("STRATA_VERIFY_FILES")
+
+
+def setUpModule():
+    os.environ["STRATA_VERIFY_FILES"] = "1"      # these tests are about the content check (SHA-256), which is asked for now: files are not hashed by default
+
+
+def tearDownModule():
+    if _VERIFY_WAS is None:
+        os.environ.pop("STRATA_VERIFY_FILES", None)
+    else:
+        os.environ["STRATA_VERIFY_FILES"] = _VERIFY_WAS
 
 
 class Base(unittest.TestCase):

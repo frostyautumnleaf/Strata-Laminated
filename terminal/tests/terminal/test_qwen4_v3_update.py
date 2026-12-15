@@ -32,12 +32,20 @@ REAL_ENGINE_PLAN = U.engine_plan
 _NO_ENGINE_STEP = mock.patch.object(U, "engine_plan", lambda cfg, components=None: None)
 
 
+_VERIFY_WAS = os.environ.get("STRATA_VERIFY_FILES")
+
+
 def setUpModule():
+    os.environ["STRATA_VERIFY_FILES"] = "1"      # these tests are about the content check (SHA-256), which is asked for now: files are not hashed by default
     _NO_ENGINE_STEP.start()           # the engine step reads this PC's own engine folders and the feed: only UpdateBringsTheEngine has one, with the fakes it names
 
 
 def tearDownModule():
     _NO_ENGINE_STEP.stop()
+    if _VERIFY_WAS is None:
+        os.environ.pop("STRATA_VERIFY_FILES", None)
+    else:
+        os.environ["STRATA_VERIFY_FILES"] = _VERIFY_WAS
 
 COMPACT = "Qwen4-35B-A3B-Compact.strata"
 BALANCED = "Qwen4-35B-A3B-Balanced.strata"

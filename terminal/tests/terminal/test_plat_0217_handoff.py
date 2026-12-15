@@ -65,6 +65,9 @@ class NoKeyboard(unittest.TestCase):
 
 class PlanSeesARenamedReader(unittest.TestCase):
     def setUp(self):
+        v = mock.patch.dict(os.environ, {"STRATA_VERIFY_FILES": "1"})   # these tests are about the content check, which is asked for now
+        v.start()
+        self.addCleanup(v.stop)
         self.home = Home().__enter__()
         self.addCleanup(self.home.__exit__, None, None, None)
         t = tempfile.TemporaryDirectory(prefix="strata-plan-reader-")

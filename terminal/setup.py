@@ -3980,6 +3980,10 @@ def download(url, dst: Path, what=None, mirrors: tuple = (), expect: tuple | Non
     if pin_here and dst.is_file() and dst.stat().st_size == pin_here[0] and not dst.with_name(dst.name + ".part").exists():
         # a file copied in by hand (or whose mark was lost) that is the pinned size: check it here, no network, so a PC with every file
         # but no internet can start
+        if not verify_whole_files():
+            mark(dst, f"size {pin_here[0]}")
+            ok(f"{what or dst.name} is already here (size {pin_here[0]:,})")
+            return
         say(f"  checking {dst.name} (SHA-256) ...")
         if _hash_file(dst, pin_here[0]) == pin_here[1]:
             mark(dst, f"sha256 {pin_here[1]}")
@@ -4236,7 +4240,7 @@ def verify_label(name: str) -> str:
 HASH_PROGRESS_FROM = 1 << 30    # a check of a file at least this big shows its progress (the tests lower it)
 #: a file at least this big is only checked for its size by default (the SHA-256 of a 49 GB model reads every byte and takes minutes); `--verify-files` or STRATA_VERIFY_FILES=1 hashes it as before.
 #: Smaller files (engines, tokenizers, the picture reader) are always hashed: that costs seconds.
-HASH_SKIP_FROM = 1 << 30
+HASH_SKIP_FROM = 0   # every file: the SHA-256 of a file is read only when asked for (--verify-files); the size decides otherwise
 
 
 def verify_whole_files() -> bool:
@@ -8550,20 +8554,33 @@ def mmproj_beside(gguf_dir, name: str, size: int | None = None):
 # lane 14: 58 of 72 answers word for word with the pinned BF16 file on the same card, none of the differences wrong about the picture; embeddings 0.9998
 # mean / 0.998 worst).  Accepted ONLY when it is already there, with this size and this SHA-256 (Unsloth rev 38bb39ee97821de2c9009abb7e93950eec396e66),
 # and only when no pinned file is found: pinned name -> (file name, bytes, sha256).  It is never downloaded.
-ALT_READERS = {MMPROJ: ("mmproj-F16.gguf", 904004000, "1f7b7f0b984cf065c604360c29c8098362ed61b290db0ff12c6f360bb1a8a980")}
+ALT_READERS = {MMPROJ: (("mmproj-F16.gguf", 904004000, "1f7b7f0b984cf065c604360c29c8098362ed61b290db0ff12c6f360bb1a8a980"),
+                        ("mmproj-BF16.gguf", 907542944, "2e788f8c511d8093c7b43cb87b2fd7e14228340318057f8fb20c86df2efe2355"))}
 _ALT_MARK = re.compile(r"alt-reader sha256 ([0-9a-f]{64})")
+
+
+def alt_entries(pinned: str) -> list:
+    """The alternative readers of `pinned`: [(file name, bytes, sha256), ...] (ALT_READERS holds one entry or a tuple of them)."""
+    v = ALT_READERS.get(pinned)
+    if not v:
+        return []
+    return [tuple(v)] if isinstance(v[0], str) else [tuple(e) for e in v]
+
+
+def reader_is(p: Path, size: int, sha: str, start: bool = True) -> bool:
+    """Is the file at `p` (already of the right size) this reader?  By its size alone unless the SHA-256 is asked for (--verify-files)."""
+    return True if not verify_whole_files() else _reader_digest(p, size, start) == sha
 
 
 def alt_reader_places(pinned: str, models_dir, roots, gguf_dir) -> list:
     """Where the alternative reader of `pinned` is looked for: the same places as the pinned one (the data folder's models/, an earlier install's
     models/, and a person's own GGUF folder: beside the shards, the folder above and that folder's models/)."""
-    alt = ALT_READERS.get(pinned)
-    if alt is None:
-        return []
-    places = [Path(models_dir) / alt[0]] + [Path(r) / "models" / alt[0] for r in roots or []]
-    if gguf_dir:
-        base = Path(gguf_dir)
-        places += [base / alt[0], base.parent / alt[0], base.parent / "models" / alt[0]]
+    places = []
+    for alt in alt_entries(pinned):
+        places += [Path(models_dir) / alt[0]] + [Path(r) / "models" / alt[0] for r in roots or []]
+        if gguf_dir:
+            base = Path(gguf_dir)
+            places += [base / alt[0], base.parent / alt[0], base.parent / "models" / alt[0]]
     return places
 
 
@@ -8573,19 +8590,19 @@ def accepted_alt_reader(pinned: str, places, *, start: bool = True):
     marks/ folder, never beside the person's file; the mark is keyed by the real path, size, modification time and change time
     (_alt_reader_mark), so a file that was replaced, also in place with its size and modification time kept, is hashed again. start=True is
     the setup run (says what it does, writes the mark); start=False is the plan (the same answer, says nothing, writes nothing)."""
-    alt = ALT_READERS.get(pinned)
-    if alt is None:
+    entries = alt_entries(pinned)
+    if not entries:
         return None
-    name, size, sha = alt
     for p in places:
         p = Path(p)
         try:
-            if p.name != name or not p.is_file() or p.stat().st_size != size:
-                continue                                   # absent, another name or another size: ignored exactly as before
+            hit = next((e for e in entries if p.name == e[0] and p.is_file() and p.stat().st_size == e[1]), None)
         except OSError:
             continue
-        digest = _reader_digest(p, size, start)
-        if digest == sha:
+        if hit is None:
+            continue                                       # absent, another name or another size: ignored exactly as before
+        name, size, sha = hit
+        if reader_is(p, size, sha, start):
             return p
         if start:
             say(f"  note: {p} has the name of Unsloth's picture reader but is a different file, so it is not used. "
@@ -8628,13 +8645,12 @@ def own_reader_by_content(gguf_dir, pinned: str, size: int | None = None, sha: s
     wanted = []                                            # (kind, size, sha)
     if size and sha:
         wanted.append(("near", int(size), str(sha)))
-    alt = ALT_READERS.get(pinned)
-    if alt is not None:
+    for alt in alt_entries(pinned):
         wanted.append(("alt", alt[1], alt[2]))
     if not wanted:
         return None
     base = Path(gguf_dir)
-    skip = {pinned.lower()} | ({alt[0].lower()} if alt is not None else set())
+    skip = {pinned.lower()} | {alt[0].lower() for alt in alt_entries(pinned)}
     for folder in (base, base.parent, base.parent / "models"):
         try:
             files = sorted(p for p in folder.iterdir() if p.suffix.lower() == ".gguf" and p.name.lower() not in skip and p.is_file())
@@ -8646,7 +8662,7 @@ def own_reader_by_content(gguf_dir, pinned: str, size: int | None = None, sha: s
             except OSError:
                 continue
             for kind, want_size, want_sha in wanted:
-                if have == want_size and _reader_digest(p, have, start) == want_sha:
+                if have == want_size and reader_is(p, have, want_sha, start):
                     return kind, p
     return None
 
@@ -11688,7 +11704,7 @@ def qwen4_tokenizer_find(name: str, dirs) -> Path | None:
     for d in dirs:
         p = Path(d) / name
         try:
-            if p.is_file() and p.stat().st_size == size and _hash_file(p, size) == sha:
+            if p.is_file() and p.stat().st_size == size and (not verify_whole_files() or _hash_file(p, size) == sha):
                 return p
         except OSError:
             continue

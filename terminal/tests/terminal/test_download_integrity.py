@@ -19,6 +19,7 @@ import re
 import shutil
 import tempfile
 import threading
+import os
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -30,6 +31,21 @@ PIECE = 64 << 10
 SIZE = 40 * PIECE + 12345            # 41 pieces, the last one short
 DATA = random.Random(7).randbytes(SIZE)
 SHA = hashlib.sha256(DATA).hexdigest()
+
+
+
+_VERIFY_WAS = os.environ.get("STRATA_VERIFY_FILES")
+
+
+def setUpModule():
+    os.environ["STRATA_VERIFY_FILES"] = "1"      # these tests are about the content check (SHA-256), which is asked for now: files are not hashed by default
+
+
+def tearDownModule():
+    if _VERIFY_WAS is None:
+        os.environ.pop("STRATA_VERIFY_FILES", None)
+    else:
+        os.environ["STRATA_VERIFY_FILES"] = _VERIFY_WAS
 
 
 class Behavior:

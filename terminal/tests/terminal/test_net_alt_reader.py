@@ -32,7 +32,13 @@ NOTE = ("  note: {path} has the name of Unsloth's picture reader but is a differ
 
 
 class Base(unittest.TestCase):
+    verify = True                                               # the content check is asked for (SizeOnly: it is not)
+
     def setUp(self):
+        if self.verify:
+            v = mock.patch.dict(os.environ, {"STRATA_VERIFY_FILES": "1"})
+            v.start()
+            self.addCleanup(v.stop)
         home = Home().__enter__()
         self.addCleanup(home.__exit__, None, None, None)
         t = tempfile.TemporaryDirectory(prefix="strata-altreader-")
@@ -86,8 +92,9 @@ class Base(unittest.TestCase):
 class TheRealPin(unittest.TestCase):
     def test_the_pinned_values_are_the_owners(self):
         import setup
-        self.assertEqual(setup.ALT_READERS[setup.MMPROJ], ("mmproj-F16.gguf", 904004000,
-                                                            "1f7b7f0b984cf065c604360c29c8098362ed61b290db0ff12c6f360bb1a8a980"))
+        self.assertEqual(setup.alt_entries(setup.MMPROJ),
+                         [("mmproj-F16.gguf", 904004000, "1f7b7f0b984cf065c604360c29c8098362ed61b290db0ff12c6f360bb1a8a980"),
+                          ("mmproj-BF16.gguf", 907542944, "2e788f8c511d8093c7b43cb87b2fd7e14228340318057f8fb20c86df2efe2355")])
         self.assertEqual(setup.MMPROJ, "mmproj-Qwen3.8-Flash-Next-BF16.gguf")
         self.assertEqual(list(setup.ALT_READERS), [setup.MMPROJ], "Flash-Next's pinned file only, no other family")
 
@@ -259,3 +266,30 @@ class Replaced(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SizeOnly(Base):
+    """By default no file is hashed: the name and the size decide (the content check is --verify-files)."""
+    verify = False
+
+    def test_the_right_name_and_size_are_enough_and_nothing_is_hashed(self):
+        (self.own / ALT).write_bytes(bytes(reversed(GOOD)))     # the size of the pinned alternative, other bytes
+        hashed = self.hashes()
+        present, said = self.plan()
+        self.assertTrue(present)
+        kind, path, said = self.start()
+        self.assertEqual((kind, path), ("alt", self.own / ALT))
+        self.assertEqual(hashed, [], "no byte of the file was read for a hash")
+
+    def test_the_wrong_size_is_still_ignored(self):
+        (self.own / ALT).write_bytes(GOOD + b"x")
+        kind, _path, _said = self.start()
+        self.assertEqual(kind, "fetch")
+
+    def test_unsloths_bf16_reader_is_one_of_the_alternatives(self):
+        import setup
+        bf16 = next(e for e in setup.alt_entries(setup.MMPROJ) if e[0] == "mmproj-BF16.gguf")
+        with mock.patch.dict(self.mod.ALT_READERS, {self.pinned: (bf16[0], 11, "0" * 64)}):
+            (self.own / "mmproj-BF16.gguf").write_bytes(b"x" * 11)
+            kind, path, _said = self.start()
+        self.assertEqual((kind, path), ("alt", self.own / "mmproj-BF16.gguf"))

@@ -400,12 +400,14 @@ def _reader_present_named(catalog, family: str | None, data_folders, own: Path |
             pass
     try:                                                     # no pinned file: a verified Unsloth mmproj-F16.gguf the person already has counts, as in setup
         mod = catalog.strata.setup_module()
-        alt = (getattr(mod, "ALT_READERS", None) or {}).get(name) if mod is not None else None
-        if alt is None:
+        entries = mod.alt_entries(name) if mod is not None and hasattr(mod, "alt_entries") else []
+        if not entries:
             return False
-        places = [Path(b) / sub / alt[0] for b in data_folders if b for sub in ("models", "Models")]
-        if own is not None:
-            places += [Path(own) / alt[0], Path(own).parent / alt[0], Path(own).parent / "models" / alt[0]]
+        places = []
+        for alt in entries:
+            places += [Path(b) / sub / alt[0] for b in data_folders if b for sub in ("models", "Models")]
+            if own is not None:
+                places += [Path(own) / alt[0], Path(own).parent / alt[0], Path(own).parent / "models" / alt[0]]
         return mod.accepted_alt_reader(name, places, start=False) is not None      # (the plan hashes without writing a mark and says nothing)
     except Exception:                                        # noqa: BLE001 - the plan must not fail on this
         return False

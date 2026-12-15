@@ -28,6 +28,9 @@ SHA = hashlib.sha256(BODY).hexdigest()
 
 class SetupRule(unittest.TestCase):
     def setUp(self):
+        v = mock.patch.dict(os.environ, {"STRATA_VERIFY_FILES": "1"})   # these tests are about the content check, which is asked for now
+        v.start()
+        self.addCleanup(v.stop)
         t = tempfile.TemporaryDirectory(prefix="strata-readercontent-")
         self.addCleanup(t.cleanup)
         self.base = Path(t.name)
