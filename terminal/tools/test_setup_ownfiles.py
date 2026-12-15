@@ -7,10 +7,12 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import io
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -102,7 +104,8 @@ class CheckingShowsItsProgress(unittest.TestCase):
             ticks = iter(range(0, 10_000, 3))
             setup.time.time = lambda: float(next(ticks))             # every read looks 3 s later: the progress line prints
             try:
-                code, text = run(setup.verify_sha256, f, size, sha.hexdigest())
+                with mock.patch.dict(os.environ, {"STRATA_VERIFY_FILES": "1"}):      # a big file is only size-checked unless asked to be hashed
+                    code, text = run(setup.verify_sha256, f, size, sha.hexdigest())
             finally:
                 setup.time.time = original
         self.assertEqual(code, 0)

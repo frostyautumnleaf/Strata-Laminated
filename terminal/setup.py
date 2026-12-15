@@ -4234,6 +4234,14 @@ def verify_label(name: str) -> str:
 
 
 HASH_PROGRESS_FROM = 1 << 30    # a check of a file at least this big shows its progress (the tests lower it)
+#: a file at least this big is only checked for its size by default (the SHA-256 of a 49 GB model reads every byte and takes minutes); `--verify-files` or STRATA_VERIFY_FILES=1 hashes it as before.
+#: Smaller files (engines, tokenizers, the picture reader) are always hashed: that costs seconds.
+HASH_SKIP_FROM = 1 << 30
+
+
+def verify_whole_files() -> bool:
+    """Is the full SHA-256 check of big model files asked for (`--verify-files`, or STRATA_VERIFY_FILES set to anything but 0/off/false/no)?  Off by default."""
+    return os.environ.get("STRATA_VERIFY_FILES", "").strip().lower() not in ("", "0", "off", "false", "no")
 
 
 def _hash_file(s: Path, size: int, clock=time.time) -> str:
@@ -4312,6 +4320,12 @@ def verify_sha256(s: Path, size: int, sha: str, own: bool = False, repair=None, 
             fail(f"{s.name} is {have:,} bytes; the published file is {size:,}",
                  "it may be cut short or another version; your file was left as it is. Copy the whole published file into the folder")
         fail(f"{s.name} is {have:,} bytes, not {size:,}", "delete it and run setup again (the download restarts)")
+    if size >= HASH_SKIP_FROM and not verify_whole_files():
+        # the size is the pinned one; reading every byte for the SHA-256 is minutes for a big model, so it is left out unless asked for (a download is also checked by its size as it arrives).
+        # The mark says so: a later `--verify-files` hashes the file (a mark without "sha256 <hash>" does not count as hashed).
+        if kept is None:
+            mark(s, f"size {size}")
+        return
     say(f"  checking {s.name} (SHA-256, {size / 1e9:.1f} GB) ...")
     digest = _hash_file(s, size)
     server_same = False                                # the repair read the whole file from the server and found no block that differs
@@ -15578,6 +15592,9 @@ def main() -> int:
     ap.add_argument("--gguf-file", action="append", metavar="ROLE=PATH",
                     help="with --gguf-dir (Qwen4 GGUF builds): a file of yours under a name of its own, by role (shard1, shard2, mmproj, mtp): "
                          "`strata scan` finds them by content and passes them. Used where it is: never copied, renamed or changed")
+    ap.add_argument("--verify-files", action="store_true",
+                    help="check the SHA-256 of every big model file (a minute or more per 10 GB; nothing is downloaded). The default checks each file's size only, "
+                         "and the small files (the engine, the tokenizer) are always hashed. STRATA_VERIFY_FILES=1 does the same")
     ap.add_argument("--prepared-beside-files", action="store_true",
                     help="with --gguf-dir (Qwen4 GGUF builds): write the prepared files (the model view for the engine, the expert table, the draft layer's "
                          "runtime) next to your files; the default is Strata's own folder, so nothing is added to yours")
@@ -15700,6 +15717,8 @@ def main() -> int:
                          "sycl = Intel Arc, EXPERIMENTAL: Linux, built from source (docs/INTEL_ARC.md)")
     ap.add_argument("--skip-build", action="store_true", help=argparse.SUPPRESS)
     a = ap.parse_args()
+    if getattr(a, "verify_files", False):
+        os.environ["STRATA_VERIFY_FILES"] = "1"        # read by verify_whole_files(); children (the tools setup starts) see it too
     if a.output == "jsonl":
         jsonl_start()
     move_over_old_layout()                             # a clone's first run after its pull to the 0.2.16 layout (Q7)
