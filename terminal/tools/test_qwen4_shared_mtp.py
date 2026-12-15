@@ -291,5 +291,31 @@ class Setup(unittest.TestCase):
             self.assertFalse((td / "mtp" / "mtp-rt-mtp-X-shared-Q8_0").exists())
 
 
+class Plan(unittest.TestCase):
+    """The launch plan (strata launch --plan) counts a shared drafter beside the person's model file as the draft layer: no 5.2 GB download is said."""
+
+    def here(self, folder, model_path):
+        from strata_cli.launch.runner import Runner
+        return Runner.shared_drafter_here(types.SimpleNamespace(s=types.SimpleNamespace(model_path=str(model_path))), folder)
+
+    def test_a_usable_shared_drafter_beside_the_model_is_the_draft_layer(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            m = td / "main.gguf"
+            write_main(m)
+            self.assertFalse(self.here(td, m))                                         # none there yet: the plan says download
+            write_drafter(td / "mtp-X-shared-Q8_0.gguf")
+            self.assertTrue(self.here(td, m))
+            self.assertFalse(self.here(None, m))
+
+    def test_one_of_another_width_is_not(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            m = td / "main.gguf"
+            write_main(m, n=128)
+            write_drafter(td / "mtp-X-shared-Q8_0.gguf")
+            self.assertFalse(self.here(td, m))
+
+
 if __name__ == "__main__":
     unittest.main()

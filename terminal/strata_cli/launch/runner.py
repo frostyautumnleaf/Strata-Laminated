@@ -1740,6 +1740,18 @@ class Runner:
             args = out
         return args
 
+    def shared_drafter_here(self, folder) -> bool:
+        """Is an Unsloth shared MTP drafter (`mtp-*-shared-*.gguf`, strata_control/shared_drafter.py) beside the person's own model files?  Setup makes the draft layer from it (setup.flash_shared_drafter_file),
+        so the plan has nothing to download for it.  Only for a model file the launch was given: with the model's own header the drafter's width and vocabulary are checked too."""
+        if folder is None:
+            return False
+        try:
+            from strata_control import shared_drafter
+            main = Path(self.s.model_path) if self.s.model_path and Path(self.s.model_path).is_file() else None
+            return shared_drafter.find([folder], main) is not None
+        except Exception:                                    # noqa: BLE001 - the plan says "download" rather than fail
+            return False
+
     def installed_gguf_args(self, model: str | None) -> list[str]:
         """A Qwen4 GGUF install can keep the prepared view and pack in Strata's data folder while the original shards live elsewhere.
         When setup runs again, give it the source folder and file names it recorded, just as on the first install."""
@@ -3592,12 +3604,13 @@ class Runner:
                 data = Path(st.folder) if st.folder else (Path(s.data_dir) if s.data_dir else (self.existing_data_dir() or self.catalog.data_dir()))
                 # the data folder the model sits in, then --data-dir and the remembered folder: setup writes the draft layer to <data-dir>/mtp/rt even when the model folder is elsewhere
                 homes = [data, *[d for d in modelstate.data_places(self.catalog, Path(s.data_dir) if s.data_dir else None) if d != data]]
-                if modelstate.mtp_choice(s.mtp, self.resolved_drafting(s.family)) != "off" and "mtp" not in have and discovery.mtp_layer_in(*homes) is None:
-                    parts.append({"kind": "mtp", "label": "the draft layer", "gb": MTP_FETCH_GB})
                 own = None
                 if s.model_path:                             # setup uses a reader that sits with the person's own files (setup.py --gguf-dir)
                     own = Path(s.model_path)
                     own = own if own.is_dir() else own.parent
+                if modelstate.mtp_choice(s.mtp, self.resolved_drafting(s.family)) != "off" and "mtp" not in have and discovery.mtp_layer_in(*homes) is None \
+                        and not self.shared_drafter_here(own):
+                    parts.append({"kind": "mtp", "label": "the draft layer", "gb": MTP_FETCH_GB})
                 # setup's rule, not any mmproj*.gguf: the pinned name (lane NET 4b; which file setup accepts is unchanged)
                 has_reader = modelstate.reader_present(self.catalog, s.family, homes, own=own)
                 if wants_pictures and "mmproj" not in have and not has_reader:

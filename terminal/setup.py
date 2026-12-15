@@ -16496,6 +16496,9 @@ def main() -> int:
     pack_now = find_in(roots, f"packs/{tag.lower()}") or data / "packs" / tag.lower()
     pack_bin = ready or ((pack_now / "experts.bin").exists() and (pack_now / "index.txt").exists())   # ready: in the download
     mtp_have = find_in(roots, "mtp/rt/experts.bin") is not None or "mtp" in own_file_map(a)   # (a shared drafter file the person named is the draft layer: no Auto pick over it)
+    if not mtp_have and shards and a.gguf_dir and a.mtp != "off":                              # ... or one that sits beside their model files (flash_shared_drafter_file finds it again at step 6)
+        from strata_control import shared_drafter
+        mtp_have = shared_drafter.find([models_dir, Path(shards[0]).parent], Path(shards[0])) is not None
     q2_avx = model == "Q2_0" and avx512 and family == "qwen"
     if not ready and (picked := auto_drafter(a, family, fam, model, hip, gpu, mtp_have, canonical=q2_avx)):      # P14: the Terminal's Auto rule, not always the 5 GB layer
         a.drafter, a.drafter_auto = picked, True
