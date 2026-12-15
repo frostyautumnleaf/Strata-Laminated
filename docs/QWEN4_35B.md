@@ -560,6 +560,14 @@ In setup (`strata launch`, `setup.py`), an MTP file of your own is used instead 
 `mtp-Qwen4-35B-A3B-<quant>.gguf` in the model folder or its `MTP/` folder under another name than Unsloth's Q8_0 file (that one still takes the BF16 route, as before). The file is checked first
 (a Qwen4-35B-A3B draft layer or a plain warning), packed into `mtp-rt-<file name>` beside the model, reused until the file changes, and found again when an install is adopted.
 
+**Shared MTP drafters (Unsloth).**  A draft layer file that has no `token_embd.weight` and no `output.weight` of its own (the GGUF key `qwen4exp.nextn_shared_target_tensors` is true; Unsloth's
+llama.cpp, unslothai/llama.cpp#240; for example `mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf`, 2.8 GB instead of 4.9 GB) borrows both from the model it drafts for.  Strata's draft layer always
+did: the engine reads the embedding and the output from the main model, and `dense.bin` never carries them, so the same converter packs such a file (`tools/qwen4_mtp_rt.py --experts native`,
+which also reads the file's separate `hc_*_down` / `hc_*_inject` tensors as well as the merged form).  What is new is the check and the way in: `strata_control/shared_drafter.py` says in plain
+words why a file is not usable (not shared, no draft block, a compressed-attention draft block, or another width, expert count or vocabulary than the model's), and the Flash-Next install uses
+one named with `--gguf-file mtp=PATH`, or a `mtp-*-shared-*.gguf` beside the model or in its `MTP/` folder, instead of fetching the ~5 GB of MTP tensors.  The runtime is `mtp-rt-<file name>`
+next to the usual `rt` folder, which is left as it was.  The draft layer only works beside the model of the same width and vocabulary (as in llama.cpp, where it runs as an MTP draft only).
+
 Measured on an RTX 5070 Ti (UD-Q4_K_XL, `--spec 3`, the bench's two runs, 26 requests each, temperature 0), the same converter on both files:
 
 | Draft-layer file | Runtime | VRAM the engine reports | Drafts accepted |

@@ -12240,6 +12240,48 @@ def qwen4_gguf_local_mtp_rt(folder: Path, gguf: Path) -> Path | None:
     return rt
 
 
+def flash_shared_drafter_file(a, folders, main) -> Path | None:
+    """The shared MTP drafter (Unsloth's `mtp-<model>-shared-<quant>.gguf`, no token embedding or output of its own: strata_control/shared_drafter.py) a Flash-Next install uses: `--gguf-file mtp=PATH`,
+    else the first usable one in the model's folders (or their MTP/ folder).  A file that is named but cannot be used gets one plain warning and None: the draft layer comes from the usual route."""
+    from strata_control import shared_drafter
+    named = own_file_map(a).get("mtp")
+    if named is not None:
+        why = shared_drafter.problem(named, main)
+        if why:
+            warn(f"the draft-layer file is not used: {why}")
+            return None
+        return named
+    return shared_drafter.find([f for f in folders if f], main)
+
+
+def flash_shared_drafter_rt(parent: Path, gguf: Path) -> Path | None:
+    """The runtime of a shared MTP drafter: tools/qwen4_mtp_rt.py packs its one block as it is (`--experts native`) into <parent>/mtp-rt-<file stem>.  The engine reads the token embedding and the output
+    from the main model, as it does for every draft layer, so nothing else is needed.  An existing runtime made from this file is reused, one made from another file of that name is made again.  A step
+    that fails gives one warning and None (MTP is optional and never stops an install)."""
+    from strata_control import shared_drafter
+    rt = parent / shared_drafter.rt_name(gguf)
+    prepared_again(rt, "qwen4_mtp_rt")
+    if (rt / "dense.bin").is_file() and prepared_files.source_state(rt, gguf) == "changed":
+        shutil.rmtree(rt, ignore_errors=True)
+    if not (rt / "dense.bin").is_file():
+        tool = ROOT / qwen4_family.GGUF_MTP_FILE_TOOL
+        if not tool.is_file():
+            warn(f"the tool that prepares the draft layer ({qwen4_family.GGUF_MTP_FILE_TOOL}) is not in this Strata yet: the shared drafter is not used")
+            return None
+        try:
+            say(f"  making the draft layer's runtime from {gguf.name} (a shared drafter: it uses this model's own embedding and output; nothing to download) ...")
+            run([sys.executable, str(tool), "--gguf", str(gguf), "--out", str(rt), "--experts", "native"])
+        except (SystemExit, subprocess.SubprocessError, OSError) as e:
+            warn(f"the shared drafter could not be prepared ({e}): the draft layer comes from the usual route")
+            shutil.rmtree(rt, ignore_errors=True)
+            return None
+        if not (rt / "dense.bin").is_file():
+            warn("the shared drafter's runtime was not written: the draft layer comes from the usual route")
+            return None
+        prepared_files.stamp(rt, "qwen4_mtp_rt", source=prepared_files.source_identity(gguf))
+    return rt
+
+
 def qwen4_drafter_room(folder: Path, need_bytes: float, already_bytes: float = 0) -> str | None:
     """The new draft layer needs `need_bytes` of room in `folder` for what it writes while it is made (less `already_bytes` an earlier try left there).  None when there is room (plus a little spare);
     else it says plainly how much and returns the sentence: the caller keeps the earlier draft layer and the model starts as it did."""
@@ -16434,7 +16476,7 @@ def main() -> int:
     # conversion, or the low-RAM mode's copy) and an existing MTP draft layer need no new room
     pack_now = find_in(roots, f"packs/{tag.lower()}") or data / "packs" / tag.lower()
     pack_bin = ready or ((pack_now / "experts.bin").exists() and (pack_now / "index.txt").exists())   # ready: in the download
-    mtp_have = find_in(roots, "mtp/rt/experts.bin") is not None
+    mtp_have = find_in(roots, "mtp/rt/experts.bin") is not None or "mtp" in own_file_map(a)   # (a shared drafter file the person named is the draft layer: no Auto pick over it)
     q2_avx = model == "Q2_0" and avx512 and family == "qwen"
     if not ready and (picked := auto_drafter(a, family, fam, model, hip, gpu, mtp_have, canonical=q2_avx)):      # P14: the Terminal's Auto rule, not always the 5 GB layer
         a.drafter, a.drafter_auto = picked, True
@@ -16561,7 +16603,14 @@ def main() -> int:
     mtp = ready_paths(model, models_dir)["mtp"] if prepared else \
         (find_in(roots, "mtp/rt/experts.bin") or data / "mtp/rt/experts.bin").parent.parent
     rt = mtp / "rt"
-    corrupt = (rt / "experts.bin").exists() and not prepared and mtp_corrupt(mtp, env)
+    shared_gguf = None
+    if not prepared and shards and a.mtp != "off" and getattr(a, "drafter", None) != "dflash2":
+        shared_gguf = flash_shared_drafter_file(a, [models_dir, Path(shards[0]).parent], Path(shards[0]))
+        shared_rt = flash_shared_drafter_rt(mtp, shared_gguf) if shared_gguf is not None else None
+        if shared_rt is not None:
+            rt = shared_rt                             # Unsloth's shared drafter: its own runtime folder; nothing is fetched (the usual BF16 route stays as it was)
+            ok(f"shared MTP drafter: {shared_gguf.name}")
+    corrupt = rt == mtp / "rt" and (rt / "experts.bin").exists() and not prepared and mtp_corrupt(mtp, env)
     if corrupt:
         warn("some MTP tensors are not the checkpoint's (a download mirror that ignored range requests, #327): "
              "fetching them again and rebuilding the draft layer")

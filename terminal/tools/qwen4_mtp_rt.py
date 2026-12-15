@@ -112,6 +112,22 @@ def _expert_type_id(fmt: str) -> int:
     return {"iq4_nl": IQ4_NL_ID, "q4_0": Q4_0_ID, "q8_0": Q8_0_ID}[fmt]
 
 
+SHARED_KEY = "qwen4exp.nextn_shared_target_tensors"
+HEAD_TENSORS = ("token_embd.weight", "output.weight")
+
+
+def is_shared_drafter(meta: dict, tensor_names=()) -> bool:
+    """Is this an Unsloth *shared* MTP drafter: a head that has no token embedding and no output matrix of its own and borrows both from the model it drafts for?
+
+    llama.cpp (unslothai/llama.cpp#240) marks such a file with the GGUF key `qwen4exp.nextn_shared_target_tensors = true` and leaves `token_embd.weight` / `output.weight` out of it.  A file
+    without the key counts as shared when it has neither tensor (an older converter that left them out)."""
+    flag = meta.get(SHARED_KEY)
+    if flag is not None:
+        return bool(flag)
+    names = set(tensor_names)
+    return not any(n in names for n in HEAD_TENSORS)
+
+
 def build_mtp_rt(src_gguf: Path, out_dir: Path, experts_fmt: str = "iq4_nl") -> dict:
     r = gguf.GGUFReader(str(src_gguf))
     try:
@@ -148,6 +164,18 @@ def _build_mtp_rt_from_reader(r, out_dir: Path, experts_fmt: str = "iq4_nl") -> 
     HC_DIM = HC * N
 
     tens = {t.name: t for t in r.tensors}
+    shared = is_shared_drafter(meta, tens)       # shared or not, the runtime reads token_embd / output from the main model and dense.bin never carries them
+
+    # The draft layer the engine runs is one dense full-attention block.  A block that has a compressed-attention ratio (the indexer's k-pool path) needs state this runtime does not have;
+    # llama.cpp's own shared heads are ratio 0 there (old converted heads mark the MTP block dense), so a file that says otherwise is refused instead of drafting wrong tokens.
+    ratios = meta.get(p + "attention.compress_ratios")
+    if ratios is not None:
+        try:
+            ratio = int(list(ratios)[trunk])
+        except (IndexError, TypeError, ValueError):
+            ratio = 0
+        if ratio > 0:
+            raise ValueError(f"the MTP block (blk.{trunk}) has compress ratio {ratio}: only a dense draft block (ratio 0) is supported")
 
     def req(suffix: str):
         full = b + suffix
@@ -316,6 +344,9 @@ def _build_mtp_rt_from_reader(r, out_dir: Path, experts_fmt: str = "iq4_nl") -> 
 
     return {
         "trunk": trunk,
+        "shared": shared,
+        "n_embd": N,
+        "n_expert": NE,
         "dense_tensors": len(entries),
         "dense_bytes": off,
         "experts_bytes": NE * blob_bytes,
@@ -562,7 +593,7 @@ def main(argv: list[str] | None = None) -> int:
         src_desc = Path(a.safetensors).name
     else:
         info = build_mtp_rt(Path(a.gguf), Path(a.out), experts_fmt=a.experts)
-        src_desc = f"blk.{info['trunk']}"
+        src_desc = f"blk.{info['trunk']}" + (" (shared drafter: embedding and output come from the main model)" if info.get("shared") else "")
     print(
         f"wrote {a.out}: {src_desc} -> experts.bin {info['experts_bytes']} B [{info['experts_desc']}], "
         f"dense.bin {info['dense_bytes']} B ({info['dense_tensors']} tensors)"
