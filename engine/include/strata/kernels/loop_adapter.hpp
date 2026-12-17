@@ -7,6 +7,10 @@
 //   * Pre-folded per-pass core LoRAs (GDN qkv/z/a/b/out, QSA q/k/v/o, MoE router gate, shared expert gate/up/down)
 //   * Coda LoRAs on layers [core_end, core_end + coda_lora_layers)
 //   * Distinct GDN and QSA recurrent/KV state slots per pass p = 1..T-1 while sharing 100% of base weights & RAM experts.
+//
+// The same per-projection hooks also carry a plain LoRA (--lora, a llama.cpp GGUF adapter, lora_gguf.hpp): `static_lora`
+// is set, loaded() stays false, so nothing of the loop (passes, mixers, extra state, per-request controls) runs and only
+// the deltas are added, on every trunk layer of the single pass.
 #pragma once
 
 #include <cstdint>
@@ -15,6 +19,8 @@
 #include <vector>
 
 namespace strata::kernels {
+
+struct LoraDims;   // lora_gguf.hpp
 
 enum class LoopTarget : int {
     kGdnQkv = 0,
@@ -65,6 +71,8 @@ struct LoopStep {
 
 struct LoopAdapter {
     bool is_loaded = false;
+    bool static_lora = false;      ///< --lora: hooks active on pass 0 of every trunk layer, without the loop
+    uint64_t static_key = 0;       ///< --lora: the adapter's identity (>= 2), part of the conversation-cache key
     int num_passes = 1;            ///< T (1 = off, 2+ = looped)
     int core_start = 16;           ///< inclusive
     int core_end = 32;             ///< exclusive
@@ -122,6 +130,11 @@ const LoopAdapter& loop_adapter();
 bool loop_adapter_load(const std::string& safetensors_path, int num_passes, float cd_omega, int64_t n_layers,
                        int64_t n_embd, int64_t hc, std::string& summary, std::string& err, bool cd_thinking = false,
                        int32_t think_start_id = 248068, int32_t think_end_id = 248069);
+
+/// --lora FILE [--lora-scale F]: a llama.cpp GGUF LoRA adapter, checked against `dims` and uploaded to the current
+/// CUDA device.  Replaces whatever adapter was loaded.
+bool lora_adapter_load(const std::string& gguf_path, float scale, const LoraDims& dims, std::string& summary,
+                       std::string& err);
 
 /// strata_dual_coda_loop_v1 files only: which coda LoRA set to use ("universal" for Ultra / Balanced / GGUF quants,
 /// "compact" for the Compact tier). Call before loop_adapter_load. Default "universal".
@@ -217,6 +230,7 @@ inline uint64_t loop_cache_key_for(bool loaded, int active_passes, float cd_omeg
 
 inline uint64_t loop_cache_key(int active_passes, float cd_omega, bool cd_thinking) {
     const LoopAdapter& la = loop_adapter();
+    if (la.static_lora) return la.static_key;   // what was read without this adapter is not this conversation
     return loop_cache_key_for(la.loaded(), active_passes, cd_omega, cd_thinking, la.think_start_id, la.think_end_id);
 }
 

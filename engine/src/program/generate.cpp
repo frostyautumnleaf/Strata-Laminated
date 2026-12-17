@@ -179,6 +179,7 @@
 #include "strata/kernels/cvec.hpp"
 #ifdef STRATA_WITH_LOOP
 #include "strata/kernels/loop_adapter.hpp"
+#include "strata/kernels/lora_gguf.hpp"
 #endif
 #include "strata/core/progress.hpp"
 #include "strata/core/stream_watch.hpp"
@@ -1262,6 +1263,8 @@ struct Options {
     bool loop_cd_thinking = false;         ///< --loop-cd-thinking (gate LoopCD-Hidden to active <think>...</think> spans)
     int32_t loop_cd_think_start = 248068;  ///< --loop-cd-think-ids START END (<think>, default Qwen3.8-Flash-Next)
     int32_t loop_cd_think_end = 248069;    ///< --loop-cd-think-ids START END (</think>, default Qwen3.8-Flash-Next)
+    std::string lora;                      ///< --lora FILE: a llama.cpp GGUF LoRA adapter (strata/kernels/lora_gguf.hpp). Opt-in.
+    float lora_scale = 1.0f;               ///< --lora-scale F (llama.cpp's --lora-scaled factor)
 #endif
 };
 
@@ -1453,6 +1456,8 @@ void usage() {
                  "  --loop-cd-omega F    optional ratio-preserving LoopCD-Hidden weight after final pass (default 0.0)\n"
                  "  --loop-cd-thinking   opt-in: gate LoopCD-Hidden to active <think>...</think> spans only\n"
                  "  --loop-cd-think-ids START END  <think> and </think> token IDs (default 248068 248069; implies --loop-cd-thinking)\n"
+                 "  --lora FILE          a LoRA adapter in llama.cpp's GGUF format (projections, router, shared expert); not with --loop-adapter or --batch\n"
+                 "  --lora-scale F       strength of --lora (default 1)\n"
 #endif
                  "  --no-token-graph     A/B: two graphs per layer (the host launches each) instead of one per token\n"
                  "  --no-fused-gr        A/B: the six-kernel hyper-connection read and a separate write (native)\n"
@@ -4482,6 +4487,8 @@ int main(int argc, char** argv) {
         }
 #ifdef STRATA_WITH_LOOP
         else if (a == "--loop-adapter") o.loop_adapter = next("--loop-adapter");
+        else if (a == "--lora") o.lora = next("--lora");
+        else if (a == "--lora-scale") o.lora_scale = std::strtof(next("--lora-scale"), nullptr);
         else if (a == "--loop-passes") o.loop_passes = std::atoi(next("--loop-passes"));
         else if (a == "--loop-coda") o.loop_coda = next("--loop-coda");
         else if (a == "--loop-cd-omega") o.loop_cd_omega = std::strtof(next("--loop-cd-omega"), nullptr);
@@ -6476,6 +6483,32 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: loop adapter loaded (%s) from %s\n", loop_sum.c_str(),
                      o.loop_adapter.c_str());
     }
+    if (!o.lora.empty()) {
+        // only the paths that carry the adapter hooks may run: a path without them would answer as the base model
+        if (!o.loop_adapter.empty() || o.batch > 0 || o.no_capture) {
+            std::fprintf(stderr, "strata generate: --lora does not run with %s yet\n",
+                         !o.loop_adapter.empty() ? "--loop-adapter" : o.batch > 0 ? "--batch" : "--no-capture");
+            return 2;
+        }
+        strata::kernels::LoraDims d;
+        d.n_embd = g.n_embd;
+        d.n_layers = g.n_layers;
+        d.qsa_interval = g.qsa_interval;
+        d.qkv = g.ssm_conv_channels;
+        d.z = g.ssm_value_dim;
+        d.v_heads = g.ssm_v_heads;
+        d.q = g.n_head * 2 * g.head_dim;
+        d.kv = g.n_head_kv * g.head_dim;
+        d.attn = g.n_head * g.head_dim;
+        d.n_expert = g.n_expert;
+        d.n_ff_shexp = g.n_ff_shexp;
+        std::string lora_sum, lora_err;
+        if (!strata::kernels::lora_adapter_load(o.lora, o.lora_scale, d, lora_sum, lora_err)) {
+            std::fprintf(stderr, "strata generate: --lora: %s\n", lora_err.c_str());
+            return 2;
+        }
+        std::fprintf(stderr, "strata generate: LoRA loaded (%s) from %s\n", lora_sum.c_str(), o.lora.c_str());
+    }
 #endif
     const int64_t mtp_drafter_mib =
         !o.mtp.empty() ? strata::core::MtpDrafter::reserve_mib(o.mtp, strata::program::stage_reserve::kDrafterMib)
@@ -7547,7 +7580,7 @@ int main(int argc, char** argv) {
             return 1;
         }
 #ifdef STRATA_WITH_LOOP
-        if (strata::kernels::loop_adapter().loaded() && !strata::kernels::loop_adapter_replicate(err)) {
+        if (!strata::kernels::loop_adapter_replicate(err)) {   // does nothing without --loop-adapter or --lora
             std::fprintf(stderr, "strata generate: layer split, CUDA%d: %s\n", st.dev, err.c_str());
             return 1;
         }

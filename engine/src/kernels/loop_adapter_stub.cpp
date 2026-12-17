@@ -21,6 +21,11 @@ bool loop_adapter_load(const std::string&, int, float, int64_t, int64_t, int64_t
 
 bool loop_adapter_replicate(std::string&) { return true; }
 
+bool lora_adapter_load(const std::string&, float, const LoraDims&, std::string&, std::string& err) {
+    err = "--lora is not implemented on this backend yet (CUDA q4_lite builds)";
+    return false;
+}
+
 void loop_adapter_free() {}
 
 int64_t loop_extra_gdn_slots(int64_t, int64_t, int64_t) { return 0; }

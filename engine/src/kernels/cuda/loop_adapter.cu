@@ -2,6 +2,7 @@
 #include "strata/kernels/loop_adapter.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/f16_bits.hpp"
+#include "strata/kernels/lora_gguf.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
@@ -252,6 +253,8 @@ struct LoopAdapterStore {
     std::vector<LoopLoraPair> core_loras;
     // Coda LoRAs: [coda_lora_layers][kCount]
     std::vector<LoopLoraPair> coda_loras;
+    // --lora: [n_layers][kCount]
+    std::vector<LoopLoraPair> static_loras;
 
     // Fixed scratch buffers (zero token-path allocs, CUDA-Graph safe)
     float* d_lora_tmp = nullptr;     // [kChunkTok, kMaxRank]
@@ -303,6 +306,7 @@ struct LoopAdapterStore {
         mixers.clear();
         core_loras.clear();
         coda_loras.clear();
+        static_loras.clear();
         d_lora_tmp = nullptr;
         d_sh_lora_tmp = nullptr;
         d_f16_tmp = nullptr;
@@ -318,6 +322,7 @@ struct LoopAdapterStore {
 
 LoopAdapter g_pub;
 bool g_per_pass_cond = true;
+LoraHost g_lora_host;   // --lora: kept for the other stages of a layer split
 LoopAdapterStore g_stores[kMaxDevices];
 
 int current_dev() {
@@ -1068,11 +1073,43 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
     return finish_store(st, cfg, total_hooks, max_in_dim, err);
 }
 
+// --lora: the pairs as they are (lora_gguf_read has folded alpha / rank and the scale into B), and scratch sized by
+// their widest rank.  The two merged state-space matrices share one A in the file; each part gets its own copy here.
+bool upload_static_lora(LoopAdapterStore& st, int device, const LoraHost& host, int64_t n_layers, std::string& err) {
+    st.reset();
+    st.device = device;
+    st.static_loras.resize((size_t) n_layers * (size_t) LoopTarget::kCount);
+    for (const LoraHostPair& h : host.pairs) {
+        LoopLoraPair& dst = st.static_loras[(size_t) h.layer * (size_t) LoopTarget::kCount + (size_t) h.target];
+        dst.a = st.upload_f32(h.a, err);
+        dst.b_eff = st.upload_f32(h.b_eff, err);
+        if (!dst.a || !dst.b_eff) { st.reset(); return false; }
+        dst.in_dim = h.in_dim;
+        dst.out_dim = h.out_dim;
+        dst.rank = h.rank;
+    }
+    const size_t tmp = (size_t) kChunkTok * (size_t) host.max_rank * sizeof(float);
+    st.max_f16_in_dim = host.max_in_dim;
+    st.d_lora_tmp = static_cast<float*>(st.alloc_dev(tmp, err));
+    st.d_sh_lora_tmp = static_cast<float*>(st.alloc_dev(tmp, err));
+    st.d_f16_tmp = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * (size_t) host.max_in_dim * sizeof(float), err));
+    if (!st.d_lora_tmp || !st.d_sh_lora_tmp || !st.d_f16_tmp) { st.reset(); return false; }
+    if (cublasCreate(&st.blas) != CUBLAS_STATUS_SUCCESS) st.blas = nullptr;   // the plain kernels do the same sums
+    st.ready = true;
+    return true;
+}
+
 }  // namespace
 
 const LoopAdapter& loop_adapter() { return g_pub; }
 
 const LoopLoraPair* LoopAdapter::lora(int pass, int64_t layer, LoopTarget target) const {
+    if (static_lora) {
+        const LoopAdapterStore& st = current_store();
+        const size_t idx = (size_t) layer * (size_t) LoopTarget::kCount + (size_t) target;
+        if (!st.ready || pass != 0 || layer < 0 || layer >= n_layers || idx >= st.static_loras.size()) return nullptr;
+        return st.static_loras[idx].valid() ? &st.static_loras[idx] : nullptr;
+    }
     if (!loaded()) return nullptr;
     const LoopAdapterStore& st = current_store();
     if (!st.ready) return nullptr;
@@ -1096,6 +1133,29 @@ const LoopLoraPair* LoopAdapter::lora(int pass, int64_t layer, LoopTarget target
 void loop_adapter_free() {
     for (int d = 0; d < kMaxDevices; ++d) g_stores[d].reset();
     g_pub = LoopAdapter{};
+    g_lora_host = LoraHost{};
+}
+
+bool lora_adapter_load(const std::string& gguf_path, float scale, const LoraDims& dims, std::string& summary,
+                       std::string& err) {
+    loop_adapter_free();
+    LoraHost host;
+    if (!lora_gguf_read(gguf_path, scale, dims, host, err)) return false;
+    const int dev = current_dev();
+    if (!upload_static_lora(g_stores[dev], dev, host, dims.n_layers, err)) return false;
+    char buf[200];
+    std::snprintf(buf, sizeof buf, "%zu matrices, rank up to %d, scale %g%s", host.pairs.size(), host.max_rank, scale,
+                  host.skipped_zero ? " (all-zero entries of layers past the trunk ignored)" : "");
+    summary = buf;
+    LoopAdapter cfg;
+    cfg.is_loaded = true;
+    cfg.static_lora = true;
+    cfg.static_key = host.key;
+    cfg.n_layers = dims.n_layers;
+    cfg.total_lora_hooks = (int) host.pairs.size();
+    g_lora_host = std::move(host);
+    g_pub = cfg;
+    return true;
 }
 
 bool loop_adapter_load(const std::string& safetensors_path, int num_passes, float cd_omega, int64_t n_layers,
@@ -1243,9 +1303,10 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
 }
 
 bool loop_adapter_replicate(std::string& err) {
-    if (!g_pub.loaded()) return true;
+    if (!g_pub.loaded() && !g_pub.static_lora) return true;
     const int dev = current_dev();
     if (g_stores[dev].ready) return true;
+    if (g_pub.static_lora) return upload_static_lora(g_stores[dev], dev, g_lora_host, g_pub.n_layers, err);
     std::map<std::string, HostTensor> tensors;
     if (!load_safetensors_cpu(g_pub.ckpt_path, tensors, err)) return false;
     LoopAdapter cfg_copy = g_pub;   // (dual_coda, coda_sel, core range and cd table travel in the copy)
