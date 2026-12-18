@@ -28,7 +28,7 @@ namespace strata::core {
 /// 0.2.20 extended to <= 13 GiB sm_86/sm_89 consumer cards: RTX 3060/3060 Ti/3070/3080, RTX 4060/4060 Ti 8G/4070/4070 Ti):
 /// compute capability 12.x cards with at most kAdaptFetchMaxVramBytes (16 GiB), or sm_86/sm_89 cards with at most
 /// kAdaptFetchLowVramBytes (13 GiB). A card with more VRAM keeps it opt-in. The switch is read once per process and only a
-/// one-card run or (`strata serve`, Strata-Laminated) a layer split of cards that all have one compute capability uses it
+/// one-card run or (`strata serve`, strata-autumn-edition) a layer split of cards that all have one compute capability uses it
 /// (helper cards, a peer tier, --batch, resident RAM mode and the other cases the start-up line names turn it off; on a split each
 /// stage admits into its own card's cache, STRATA_ADAPT_FETCH_SPLIT=0 keeps the one-card rule), so the card that decides is the
 /// engine's main one (STRATA_PRIMARY_DEVICE).

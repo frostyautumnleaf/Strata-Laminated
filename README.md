@@ -228,11 +228,11 @@ Not sure what fits? [Choose a model for your computer](docs/MODELS.md#pick-by-me
 You need an NVIDIA driver and the CUDA toolkit on Linux. Other systems: see [source install](docs/SOURCE_INSTALL.md).
 
 ```sh
-git clone https://github.com/frostyautumnleaf/Strata-Laminated.git
+git clone https://github.com/frostyautumnleaf/strata-autumn-edition.git
 ```
 
 ```sh
-cd Strata-Laminated && ./setup.sh --build
+cd strata-autumn-edition && ./setup.sh --build
 ```
 
 `--build` matters: without it, setup may fetch a ready-made upstream engine that has none of the engine changes above.
@@ -246,7 +246,7 @@ cd Strata-Laminated && ./setup.sh --build
 ### Qwen4-35B-A3B, with pictures and drafting
 
 For Linux with an NVIDIA card, the CUDA toolkit, CMake, Ninja, a C++ compiler and Python 3.10 or newer. Run every command
-from the `Strata-Laminated` folder. Nothing here downloads a model.
+from the `strata-autumn-edition` folder. Nothing here downloads a model.
 
 [Autumn Natter](https://github.com/frostyautumnleaf/autumn-natter) users can skip this: **Install** for Strata under Program in the
 settings does the building and preparing.

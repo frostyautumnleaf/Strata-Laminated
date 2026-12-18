@@ -579,7 +579,7 @@
    "last_date": "2026-12-09",
    "status": "rollback",
    "owner": "",
-   "note": "0: STRATA_ADAPT_FETCH keeps the one-card rule and is off for a layer split of `strata serve` (Strata-Laminated lets it run on a split by default: each stage admits into its own card's cache). Not run on two or more real cards.",
+   "note": "0: STRATA_ADAPT_FETCH keeps the one-card rule and is off for a layer split of `strata serve` (strata-autumn-edition lets it run on a split by default: each stage admits into its own card's cache). Not run on two or more real cards.",
    "retire_after": "",
    "retired_in": ""
   },
