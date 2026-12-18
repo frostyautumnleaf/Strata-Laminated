@@ -14,6 +14,7 @@
 | Fix an install or startup problem | [Troubleshooting](TROUBLESHOOTING.md) |
 | Check privacy, downloads and network access | [Safety and privacy](SAFETY.md) |
 | Send a video to a model that reads pictures | [Videos in chat](VIDEO.md) |
+| Feed a live screen or camera to an agent, step after step | [Anchors and video_frames](AGENT_ANCHORS.md) |
 
 ## Hardware
 

@@ -46,8 +46,12 @@ import urllib.request
 from http.client import HTTPException
 from pathlib import Path
 
-#: The content parts that carry a video.
-VIDEO_PARTS = ("video_url", "input_video", "video")
+#: The content parts that carry a video.  `video_frames` is Strata's own for a LIVE feed (a screen, a camera): the client sends the frames itself,
+#: `{"type": "video_frames", "frames": [{"t": 12.5, "jpeg": "<base64>"}, ...]}` (`t` in seconds on the client's clock, in order; `"data"` or `"url"` as a
+#: data: URL work for the picture too), so nothing is cut into a clip and decoded again by ffmpeg.  The frames are used as they are (the client
+#: brings them to a size whose sides are multiples of 32); they are paired and labelled exactly as a decoded clip's.
+VIDEO_PARTS = ("video_url", "input_video", "video", "video_frames")
+FRAME_PARTS = ("video_frames",)
 
 DEFAULT_FPS = 2.0
 DEFAULT_MAX_FRAMES = 768
@@ -93,6 +97,39 @@ def source_of(part: dict) -> str:
         if isinstance(value, str) and value:
             return value
     return ""
+
+
+def frames_of(part: dict) -> "Frames | None":
+    """The frames a `video_frames` part carries as [(second, JPEG bytes)], or None for any other video part.  A ValueError names what is wrong."""
+    if part.get("type") not in FRAME_PARTS:
+        return None
+    raw = part.get("frames")
+    if not isinstance(raw, list) or not raw:
+        raise ValueError('video_frames: "frames" must be a non-empty list of {"t": seconds, "jpeg": base64}')
+    if len(raw) > 2 * DEFAULT_MAX_FRAMES:
+        raise ValueError(f"video_frames: at most {2 * DEFAULT_MAX_FRAMES} frames in one part")
+    out = Frames()
+    last = None
+    for n, f in enumerate(raw):
+        if not isinstance(f, dict):
+            raise ValueError(f"video_frames: frame {n} is not an object")
+        t = f.get("t", n * 0.5)
+        if isinstance(t, bool) or not isinstance(t, (int, float)) or not math.isfinite(t):
+            raise ValueError(f"video_frames: frame {n} has no usable time t")
+        if last is not None and t < last:
+            raise ValueError(f"video_frames: frame {n} is earlier than the one before it")
+        last = float(t)
+        blob = f.get("jpeg") or f.get("data") or f.get("url") or ""
+        if isinstance(blob, str) and blob.startswith("data:"):
+            blob = blob.split(",", 1)[-1]
+        try:
+            data = base64.b64decode(blob, validate=False)
+        except (ValueError, TypeError):
+            raise ValueError(f"video_frames: frame {n} is not base64") from None
+        if len(data) < 16:
+            raise ValueError(f"video_frames: frame {n} is empty")
+        out.append((float(t), data))
+    return out
 
 
 def part_options(part: dict) -> dict:
@@ -341,11 +378,12 @@ def _url(jpeg: bytes) -> str:
     return "data:image/jpeg;base64," + base64.b64encode(jpeg).decode("ascii")
 
 
-def parts_of(source: str, opts: dict, *, pairs: bool, offline: bool = False, cancel=None) -> list[dict]:
+def parts_of(source: str, opts: dict, *, pairs: bool, offline: bool = False, cancel=None, frames=None) -> list[dict]:
     """The template's items for a video.  Pairs: for each group of two frames its time (the middle of theirs) and one picture whose source is the
     two frames, `(first, second)`, which the picture reader takes as one temporal group (the second is None for a frame left alone).  Pictures: for each
     frame its time and a picture."""
-    frames = sample(load(source, offline=offline), opts, pairs, cancel)
+    if frames is None:
+        frames = sample(load(source, offline=offline), opts, pairs, cancel)
     items: list[dict] = []
     if pairs:
         for n in range(0, len(frames), TEMPORAL):
@@ -371,7 +409,7 @@ def expand(messages: list[dict], request_options: dict | None = None, *, pairs: 
         for item in content:
             if isinstance(item, dict) and item.get("type") == "video":
                 opts = options(request_options, item.get("options"))
-                out.extend(parts_of(item.get("source", ""), opts, pairs=pairs, offline=offline, cancel=cancel))
+                out.extend(parts_of(item.get("source", ""), opts, pairs=pairs, offline=offline, cancel=cancel, frames=item.get("frames")))
                 count += 1
             else:
                 out.append(item)

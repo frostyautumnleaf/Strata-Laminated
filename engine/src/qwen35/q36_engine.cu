@@ -1917,9 +1917,13 @@ struct Engine {
     struct Ckpt {
         int64_t pos = -1;      // -1: this ring slot holds no checkpoint
         int32_t rdelta = 0;
+        bool anchor = false;   // an agent anchor (GEN anchor=): kept apart from the periodic ring, replaced by recency only
+        uint64_t stamp = 0;    // anchors: when it was saved or last resumed (the least recent one makes room)
         Pin buf;
     };
     int ckpt_n = 0;                    // STRATA_Q36_CKPT_N (ring depth; 0: the feature is off)
+    int anchor_n = 4;                  // STRATA_Q36_ANCHORS: slots for agent anchors beside the ring (GEN anchor=<pos>,...; 0 = none)
+    uint64_t anchor_clock = 0;
     int64_t ckpt_every = 4096;         // STRATA_Q36_CKPT_EVERY (tokens between checkpoints)
     int ckpt_layers = 0;               // GDN layers checkpointed (the MTP block has none)
     size_t ckpt_conv_bytes = 0;        // per GDN layer: C * (dconv - 1) floats
@@ -2415,6 +2419,7 @@ struct Engine {
                 return e == v ? dflt : x;
             };
             ckpt_n = (int) std::max<long long>(0, envn("STRATA_Q36_CKPT_N", 4));
+            anchor_n = (int) std::max<long long>(0, std::min<long long>(16, envn("STRATA_Q36_ANCHORS", 4)));
             ckpt_every = std::max<long long>(1, envn("STRATA_Q36_CKPT_EVERY", 4096));
             if (ckpt_n > 0) {
                 ckpt_conv_bytes = (size_t) g.ssm_conv_channels * (size_t) (g.ssm_d_conv - 1) * 4;
@@ -2480,7 +2485,7 @@ struct Engine {
     /// the engine stream, the bytes read only once the stream is idle, then the position recorded and the ring advanced.
     void ckpt_save(Sess& ss, int64_t p) {
         if (ckpt_n <= 0 || ckpt_bytes == 0) return;
-        if (ss.ckpts.empty()) ss.ckpts.resize((size_t) ckpt_n);
+        if (ss.ckpts.empty()) ss.ckpts.resize((size_t) (ckpt_n + anchor_n));
         Ckpt& c = ss.ckpts[(size_t) (ss.ckpt_next % ckpt_n)];
         c.buf.ensure(ckpt_bytes / 4);
         float* d = c.buf.p;
@@ -2498,6 +2503,42 @@ struct Engine {
         c.rdelta = ss.rdelta;
         ss.ckpt_next = (ss.ckpt_next + 1) % ckpt_n;
         ss.ckpt_last_k = p / std::max<int64_t>(1, ckpt_every);
+    }
+    /// An agent anchor: the recurrent state of session ss at exactly position `p` (the tokens before p are in the cells), kept in a slot
+    /// of its own beside the periodic ring so a prompt that reads on past it and rolls back to it - a video chunk and the answer
+    /// to it dropped, the next step's text appended at p - resumes there at once, whatever the ring has since overwritten.  An anchor
+    /// at the same position is replaced; else a free slot, else the least recently used anchor.  False: no anchors on this engine.
+    bool ckpt_save_anchor(Sess& ss, int64_t p) {
+        if (ckpt_n <= 0 || ckpt_bytes == 0 || anchor_n <= 0 || p <= 0) return false;
+        if (ss.ckpts.empty()) ss.ckpts.resize((size_t) (ckpt_n + anchor_n));
+        int pick = -1;
+        for (int i = ckpt_n; i < ckpt_n + anchor_n && pick < 0; ++i)
+            if (ss.ckpts[(size_t) i].pos == p) pick = i;
+        for (int i = ckpt_n; i < ckpt_n + anchor_n && pick < 0; ++i)
+            if (ss.ckpts[(size_t) i].pos < 0) pick = i;
+        if (pick < 0) {
+            pick = ckpt_n;
+            for (int i = ckpt_n; i < ckpt_n + anchor_n; ++i)
+                if (ss.ckpts[(size_t) i].stamp < ss.ckpts[(size_t) pick].stamp) pick = i;
+        }
+        Ckpt& c = ss.ckpts[(size_t) pick];
+        c.buf.ensure(ckpt_bytes / 4);
+        float* d = c.buf.p;
+        size_t off = 0;
+        for (size_t l = 0; l < ss.conv.size(); ++l) {
+            if (ss.conv[l] == nullptr) continue;
+            CK(cudaMemcpyAsync(d + off / 4, ss.conv[l], ckpt_conv_bytes, cudaMemcpyDeviceToHost, st));
+            off += ckpt_conv_bytes;
+            CK(cudaMemcpyAsync(d + off / 4, ss.S[l], ckpt_S_bytes, cudaMemcpyDeviceToHost, st));
+            off += ckpt_S_bytes;
+        }
+        CK(cudaMemcpyAsync(d + off / 4, ss.hlast, ckpt_h_bytes, cudaMemcpyDeviceToHost, st));
+        CK(cudaStreamSynchronize(st));
+        c.pos = p;
+        c.rdelta = ss.rdelta;
+        c.anchor = true;
+        c.stamp = ++anchor_clock;
+        return true;
     }
     /// The current session crossed a multiple of STRATA_Q36_CKPT_EVERY: take a checkpoint (once per multiple).
     void ckpt_maybe() {
@@ -2530,6 +2571,8 @@ struct Engine {
         rdelta = c->rdelta;
         for (Ckpt& ck : ss.ckpts)
             if (ck.pos > p) ck.pos = -1;
+        for (Ckpt& ck : ss.ckpts)
+            if (ck.anchor && ck.pos == p) ck.stamp = ++anchor_clock;   // (the anchor just used is the most recent)
         ss.ckpt_last_k = p / std::max<int64_t>(1, ckpt_every);
         if (&ss == &sess[(size_t) cur]) {   // the engine's own copies of the position / offset (the decode graphs read the latter)
             pos = p;
@@ -5293,6 +5336,7 @@ struct Serve {
         const long long max_new = std::strtoll(p, &p, 10);
         Sampling smp;
         std::vector<uint64_t> img_keys;
+        std::vector<int64_t> anchors;
         for (;;) {
             while (*p == ' ') ++p;
             const char* st0 = p;
@@ -5311,6 +5355,17 @@ struct Serve {
             else if (key == "penalty_freq") smp.freq = std::strtof(v, nullptr);
             else if (key == "penalty_present") smp.present = std::strtof(v, nullptr);
             else if (key == "seed") smp.seed = std::strtoull(v, nullptr, 10);
+            else if (key == "anchor") {   // agent anchors: prompt positions to snapshot the recurrent state at while reading (a later request may resume there)
+                const char* q = v;
+                while (*q) {
+                    char* qe = nullptr;
+                    const long long x = std::strtoll(q, &qe, 10);
+                    if (qe == q) break;
+                    if (x > 0) anchors.push_back((int64_t) x);
+                    q = *qe == ',' ? qe + 1 : qe;
+                    if (*qe != ',' && *qe != '\0') break;
+                }
+            }
             else if (key == "img_keys") {
                 const char* q = v;
                 img_keys.clear();
@@ -5401,20 +5456,35 @@ struct Serve {
         const Engine::TierSnap tstart = E.tier_snap();   // S7: the tier's counters for this request alone
         const int64_t fresh = (int64_t) (ids.size() - reuse);
         bool cancelled = false;
-        const int64_t got = E.process(ids.data() + reuse, fresh, [&](int64_t done) -> bool {
-            std::printf("PP %lld %lld %.0f %.1f\n", (long long) done, (long long) fresh, ms_since(t0),
-                        (double) done / std::max(1e-9, ms_since(t0) / 1000.0));
-            std::fflush(stdout);
-            if (n_active > 0 && done < fresh) {
-                poll_control();
-                // the slots decoding go on between a read's chunks (the last chunk's
-                for (int w = 0; w < read_windows && n_active > 0; ++w) window();   // logits must stay for the first token)
-            } else {
-                poll_control();
-            }
-            if (stop.load() && done < fresh) { cancelled = true; return false; }
-            return true;
-        });
+        // the read in pieces that end at the request's anchors (inside the fresh part only): the recurrent state is saved there
+        std::vector<int64_t> ends;
+        std::sort(anchors.begin(), anchors.end());
+        for (int64_t a : anchors)
+            if (a > (int64_t) reuse && a < (int64_t) ids.size() && (ends.empty() || ends.back() != a - (int64_t) reuse))
+                ends.push_back(a - (int64_t) reuse);
+        ends.push_back(fresh);
+        int64_t got = 0;
+        for (const int64_t end : ends) {
+            const int64_t from = got, seg = end - from;
+            const int64_t g_seg = E.process(ids.data() + reuse + from, seg, [&](int64_t done_seg) -> bool {
+                const int64_t done = from + done_seg;
+                std::printf("PP %lld %lld %.0f %.1f\n", (long long) done, (long long) fresh, ms_since(t0),
+                            (double) done / std::max(1e-9, ms_since(t0) / 1000.0));
+                std::fflush(stdout);
+                if (n_active > 0 && done < fresh) {
+                    poll_control();
+                    // the slots decoding go on between a read's chunks (the last chunk's
+                    for (int w = 0; w < read_windows && n_active > 0; ++w) window();   // logits must stay for the first token)
+                } else {
+                    poll_control();
+                }
+                if (stop.load() && done < fresh) { cancelled = true; return false; }
+                return true;
+            });
+            got += g_seg;
+            if (g_seg < seg) break;   // cancelled inside this piece
+            if (end < fresh) E.ckpt_save_anchor(ss, (int64_t) reuse + end);
+        }
         ss.live.insert(ss.live.end(), ids.begin() + (long) reuse, ids.begin() + (long) reuse + (long) got);
         ss.imgs.clear();
         bool cut = false;

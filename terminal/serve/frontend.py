@@ -393,7 +393,8 @@ def _parts_of(content):
         if part.get("type") in IMAGE_PARTS:
             items.append({"type": "image", "source": _image_source(part)})
         elif _video.is_video(part):
-            items.append({"type": "video", "source": _video.source_of(part), "options": _video.part_options(part)})
+            items.append({"type": "video", "source": _video.source_of(part), "options": _video.part_options(part),
+                          **({"frames": _video.frames_of(part)} if part.get("type") in _video.FRAME_PARTS else {})})
         elif part.get("type") in TEXT_PARTS and "text" in part:
             items.append({"type": "text", "text": part.get("text", "")})
     return items

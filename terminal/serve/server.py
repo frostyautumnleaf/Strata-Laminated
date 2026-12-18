@@ -1683,6 +1683,11 @@ class StrataEngine:
             pn = prefix.get("tokens")
             if isinstance(pn, int) and not isinstance(pn, bool) and pn > 0:
                 keys += f" pin={pn}"
+        # "strata_anchors" (resolved by Service.resolve_anchors to token positions): the engine snapshots its recurrent state at exactly these
+        # positions while it reads the prompt (the q36 engine; the other engines are never sent the key)
+        anchors = sampling.get("strata_anchor_pos")
+        if not split and isinstance(anchors, list) and anchors and all(isinstance(a, int) and not isinstance(a, bool) and a > 0 for a in anchors):
+            keys += " anchor=" + ",".join(str(a) for a in anchors)
         # logprobs: the engine writes an `LP` line after each `T` line (an engine without them ignores
         # the key, so an older engine answers exactly as it did).  Absent = no LP lines at all.
         k = top_logprobs(sampling)
@@ -6433,12 +6438,44 @@ class Service:
                 n = req["strata_prefix"].get("tokens", 0)
                 n = (n // chunk) * chunk if chunk > 0 else 0
                 req["strata_prefix"] = {"tokens": n} if n > 0 else {}
+        if isinstance(req, dict) and req.get("strata_anchors") is not None:
+            req["strata_anchor_pos"] = self.resolve_anchors(req["strata_anchors"], ids)
         if self.inkling:                       # the thinking level decides (a forced call skips the thinking)
             word, level = inkling_dialect.effort_of(kwargs)
             if isinstance(req, dict):
                 req["strata_effort"] = word      # (the default budget of this level: reasoning_budget)
             return ids, level > 0.0 and not force, max_new
         return ids, thinking_enabled(kwargs), max_new
+
+    #: What a request's "strata_anchors" may name: where in the prompt the engine snapshots its recurrent state while reading, so that a
+    #: later request that shares everything before that point and differs after it (an agent that drops the last turn's video and what
+    #: the model answered, then appends a short text record and the next video) resumes AT the anchor instead of at the nearest periodic
+    #: checkpoint, thousands of tokens back.  "system": where the first message ends (the system prompt and its tools).  "last_message":
+    #: where the last message before the generation prompt starts.
+    ANCHOR_NAMES = ("system", "last_message")
+
+    def resolve_anchors(self, spec, ids) -> list[int]:
+        """["system", "last_message"] (any of ANCHOR_NAMES, or plain token positions) -> the token positions in `ids`, ascending, each inside the prompt
+        (0 < p < len(ids)); a name that does not apply (a one-message prompt) is left out.  Needs an engine that keeps anchors (Qwen3.5 / Qwen3.6
+        on the q36 engine); the others ignore the key."""
+        if not isinstance(spec, list) or not all(isinstance(a, (str, int)) and not isinstance(a, bool) for a in spec):
+            raise ValueError('strata_anchors: a list of "system", "last_message" or token positions')
+        start = self.tok.encode("<|im_start|>", parse_special=True)
+        starts = [j for j, t in enumerate(ids) if len(start) == 1 and t == start[0]]
+        out = set()
+        for a in spec:
+            if isinstance(a, int):
+                if 0 < a < len(ids):
+                    out.add(a)
+            elif a == "system":
+                if len(starts) >= 2:
+                    out.add(starts[1])
+            elif a == "last_message":
+                if len(starts) >= 3:        # the generation prompt opens the last turn: the message before it starts at the one before
+                    out.add(starts[-2])
+            else:
+                raise ValueError(f'strata_anchors: "{a}" is not one of {", ".join(self.ANCHOR_NAMES)}')
+        return sorted(p for p in out if 0 < p < len(ids))
 
     PREFIX_END = "\u0001strata-prefix-end\u0001"          # marks where a message's shared part ends in the rendered prompt
 
