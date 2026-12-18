@@ -118,6 +118,23 @@ __device__ float block_sum(float v) {
 }
 
 
+// The patch matrix [N][K0] of a frame the GPU holds as 8-bit interleaved RGB, built where it is: token t (tokens in 2x2-merge order), element
+// c * P * P + ky * P + kx.  The frame sits at (left, top) of the w x h picture the tower reads and the rest of the picture is black (resize_pad_ceil's
+// canvas); every value is (v / 255 - mean) / std, the expression of the host's lookup table.
+__global__ void k_patchify_rgb8(const uint8_t* __restrict__ rgb, size_t pitch, int sw, int sh, int left, int top, int nbx, int P, float m0, float m1, float m2, float s0, float s1, float s2, float* __restrict__ out) {
+    const int t = blockIdx.x, b = t / 4, r = t % 4;
+    const int py = 2 * (b / nbx) + r / 2, px = 2 * (b % nbx) + r % 2;
+    const int K0 = 3 * P * P;
+    float* o = out + (size_t) t * K0;
+    for (int e = threadIdx.x; e < K0; e += blockDim.x) {
+        const int c = e / (P * P), q = e % (P * P), ky = q / P, kx = q % P;
+        const int y = py * P + ky - top, x = px * P + kx - left;
+        const float v = (y >= 0 && y < sh && x >= 0 && x < sw) ? (float) rgb[(size_t) y * pitch + (size_t) x * 3 + c] : 0.0f;
+        const float mean = c == 0 ? m0 : (c == 1 ? m1 : m2), sd = c == 0 ? s0 : (c == 1 ? s1 : s2);
+        o[e] = (v / 255.0f - mean) / sd;
+    }
+}
+
 // x[t] += patch bias + the position table resized (bilinear, align corners: ggml's maths, in float) to the token's grid position
 __global__ void k_patch_post(float* __restrict__ x, const float* __restrict__ bias, const float* __restrict__ pos, int G, int pw, int ph, int nbx, int D) {
     const int t = blockIdx.x, b = t / 4, r = t % 4;
@@ -605,6 +622,8 @@ struct VitGpuImpl {
     float *patch_w = nullptr, *patch_w0 = nullptr, *patch_w1 = nullptr, *patch_b = nullptr, *pos = nullptr, *post_w = nullptr, *post_b = nullptr, *mm0_b = nullptr, *mm2_b = nullptr;
     DevW mm0, mm2;
     std::vector<DevLayer> layers;
+    uint8_t* d_frame[2] = {nullptr, nullptr};   // decoded frames (encode_device), grown when a bigger one comes
+    size_t d_frame_bytes[2] = {0, 0};
     bool q8_expand = false;           // STRATA_VIT_Q8_EXPAND=1: opt out of compact Q8_0 weight storage (#6470)
     uint16_t* d_q8_f16 = nullptr;     // shared F16 dequant scratch for compact Q8_0 weight matrices (#6470)
     size_t q8_scratch_elems = 0;
@@ -834,6 +853,7 @@ struct VitGpuImpl {
         lt_close();
 #endif
         for (void* p : allocs) (void) cudaFree(p);
+        for (uint8_t* p : d_frame) if (p) (void) cudaFree(p);
         if (blas) cublasDestroy(blas);
     }
     template <class T> bool alloc(T*& p, size_t n, std::string& err, bool weight) {
@@ -1066,6 +1086,13 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
     if (!vit_geometry_supported(g, why)) { err = "this tower is not supported: " + why; return false; }
     m.g = g;
     m.device = device;
+#if !defined(STRATA_VIT_HIP)
+    // The host thread sleeps while the card works.  A tower is a long run of asynchronous launches that ends in one copy back, so the default (the thread spins
+    // on the card's flag) only kept a processor core at 100% for the whole of a picture's ~200 ms.  Must come before this process first uses the device;
+    // STRATA_VIT_SPIN=1 keeps the spinning.
+    if (!std::getenv("STRATA_VIT_SPIN")) (void) cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync);
+    (void) cudaGetLastError();
+#endif
 #if defined(STRATA_VIT_HIP)
     bool fa_default = false;      // the fused attention is the default on gfx1151 (below); STRATA_VIT_FA overrides it either way
 #endif
@@ -1198,13 +1225,53 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
 }
 
 bool VitGpu::encode(const PreparedImage& img, std::vector<float>& rows, int& nx, int& ny, std::string& err) {
+    return encode_any(&img, nullptr, nullptr, img.w, img.h, rows, nx, ny, err);
+}
+
+bool VitGpu::encode_device(const DeviceFrame& a, const DeviceFrame* b, int w, int h, std::vector<float>& rows, int& nx, int& ny, std::string& err) {
+    return encode_any(nullptr, &a, b, w, h, rows, nx, ny, err);
+}
+
+uint8_t* VitGpu::frame_buffer(int slot, size_t bytes, std::string& err) {
+    VitGpuImpl& m = *impl_;
+    if (slot < 0 || slot > 1) { err = "no such frame slot"; return nullptr; }
+    if (cudaSetDevice(m.device) != cudaSuccess) { err = "cannot use the GPU"; return nullptr; }
+    if (m.d_frame_bytes[slot] < bytes) {
+        if (m.d_frame[slot]) { (void) cudaFree(m.d_frame[slot]); m.d_frame[slot] = nullptr; m.d_frame_bytes[slot] = 0; }
+        void* q = nullptr;
+        const size_t want = std::max(bytes, (size_t) 2048 * 2048 * 3);   // room for a 2K frame to begin with: no growing at the second frame
+        const cudaError_t e = cudaMalloc(&q, want);
+        if (e != cudaSuccess) { err = std::string("GPU memory: ") + cudaGetErrorString(e); (void) cudaGetLastError(); return nullptr; }
+        m.d_frame[slot] = (uint8_t*) q;
+        m.d_frame_bytes[slot] = want;
+    }
+    return m.d_frame[slot];
+}
+
+bool VitGpu::put_frame(const uint8_t* host_rgb, int w, int h, int slot, DeviceFrame& out, std::string& err) {
+    uint8_t* d = frame_buffer(slot, (size_t) w * h * 3, err);
+    if (!d) return false;
+    if (cudaMemcpy(d, host_rgb, (size_t) w * h * 3, cudaMemcpyHostToDevice) != cudaSuccess) { err = "GPU copy failed"; return false; }
+    out.rgb = d; out.w = w; out.h = h; out.pitch = (size_t) w * 3;
+    return true;
+}
+
+bool VitGpu::get_frame(const DeviceFrame& f, ImageU8& out, std::string& err) {
+    out.w = f.w; out.h = f.h;
+    out.rgb.resize((size_t) f.w * f.h * 3);
+    for (int y = 0; y < f.h; ++y)
+        if (cudaMemcpy(&out.rgb[(size_t) y * f.w * 3], f.rgb + (size_t) y * f.pitch, (size_t) f.w * 3, cudaMemcpyDeviceToHost) != cudaSuccess) { err = "GPU copy failed"; return false; }
+    return true;
+}
+
+bool VitGpu::encode_any(const PreparedImage* imgp, const DeviceFrame* da, const DeviceFrame* db, int pic_w, int pic_h, std::vector<float>& rows, int& nx, int& ny, std::string& err) {
     VitGpuImpl& m = *impl_;
     const VitGeometry& g = m.g;
     if (m.layers.empty()) { err = "the tower is not loaded"; return false; }
-    if (img.w <= 0 || img.h <= 0 || img.w % g.align() != 0 || img.h % g.align() != 0) { err = "the picture size is not a multiple of patch * merge"; return false; }
+    if (pic_w <= 0 || pic_h <= 0 || pic_w % g.align() != 0 || pic_h % g.align() != 0) { err = "the picture size is not a multiple of patch * merge"; return false; }
     if (g.head_dim > 96 || g.head_dim % 4 != 0) { err = "this head size is not handled by the GPU attention kernel"; return false; }
     const int P = g.patch, D = g.width, H = g.heads, HD = g.head_dim, F = g.ffn;
-    const int pw = img.w / P, ph = img.h / P, N = pw * ph, nbx = pw / 2;
+    const int pw = pic_w / P, ph = pic_h / P, N = pw * ph, nbx = pw / 2;
     nx = pw / 2;
     ny = ph / 2;
     if (cudaSetDevice(m.device) != cudaSuccess) { err = "cannot use the GPU"; return false; }
@@ -1227,14 +1294,23 @@ bool VitGpu::encode(const PreparedImage& img, std::vector<float>& rows, int& nx,
         pmark = now;
     };
     const int K0 = 3 * P * P;
-    const bool pair = !img.chw2.empty();
-    if (pair && (m.patch_w1 == nullptr || img.chw2.size() != img.chw.size())) {
+    const bool pair = imgp ? !imgp->chw2.empty() : db != nullptr;
+    if (pair && (m.patch_w1 == nullptr || (imgp && imgp->chw2.size() != imgp->chw.size()))) {
         err = m.patch_w1 == nullptr ? "this picture reader file has one temporal tap, so it cannot read a pair of frames" : "the two frames of a pair differ in size";
         return false;
     }
     // the patch matrix [N][K0] of a frame, channel-major per patch, tokens in 2x2-merge order, built on the host; it lives in the context buffer (free until the
     // first attention)
+    auto put_device = [&](const DeviceFrame& f) {
+        const int left = (pic_w - f.w) / 2, top = (pic_h - f.h) / 2;
+        if (f.w > pic_w || f.h > pic_h) { err = "a frame is larger than the picture"; return false; }
+        k_patchify_rgb8<<<N, 256>>>(f.rgb, f.pitch, f.w, f.h, left, top, nbx, P, g.mean[0], g.mean[1], g.mean[2], g.stdv[0], g.stdv[1], g.stdv[2], m.d_ctx);
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) { err = std::string("patch matrix: ") + cudaGetErrorString(e); return false; }
+        return true;
+    };
     auto put_patches = [&](const std::vector<float>& frame) {
+        const PreparedImage& img = *imgp;
         std::vector<float> pm((size_t) N * K0);
         const size_t plane = (size_t) img.w * img.h;
         for (int t = 0; t < N; ++t) {
@@ -1247,7 +1323,7 @@ bool VitGpu::encode(const PreparedImage& img, std::vector<float>& rows, int& nx,
         if (cudaMemcpy(m.d_ctx, pm.data(), pm.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) { err = "GPU copy failed"; return false; }
         return true;
     };
-    if (!put_patches(img.chw)) return false;
+    if (!(imgp ? put_patches(imgp->chw) : put_device(*da))) return false;
     stage(0);
     // patch embedding (float32 GEMM), then bias + position.  A still picture is fed to both temporal taps, so it reads their sum; a pair of video frames reads
     // the first tap on the first frame plus the second tap on the second one (the product accumulates into the first)
@@ -1255,7 +1331,7 @@ bool VitGpu::encode(const PreparedImage& img, std::vector<float>& rows, int& nx,
     pw_w.p = pair ? m.patch_w0 : m.patch_w; pw_w.kind = K_F32; pw_w.rows = D; pw_w.cols = K0;
     if (!m.gemm(pw_w, m.d_ctx, N, m.d_x, CUDA_R_32F, err)) return false;
     if (pair) {
-        if (!put_patches(img.chw2)) return false;
+        if (!(imgp ? put_patches(imgp->chw2) : put_device(*db))) return false;
         pw_w.p = m.patch_w1;
         if (!m.gemm(pw_w, m.d_ctx, N, m.d_x, CUDA_R_32F, err, 1.0f)) return false;
     }
@@ -1366,6 +1442,9 @@ bool VitGpu::encode(const PreparedImage& img, std::vector<float>& rows, int& nx,
     if (!sync_err("the projector")) return false;
     stage(6);
     rows.resize((size_t) M * g.out_dim);
+    // wait for the tower here, with the device's own wait (it sleeps: see the blocking-sync flag in load); the copy below would wait for the same work, but a
+    // plain cudaMemcpy spins for it (a processor core at 100% for the ~150 ms the card takes)
+    (void) cudaDeviceSynchronize();
     if (cudaMemcpy(rows.data(), m.d_out, rows.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) { err = std::string("GPU copy failed: ") + cudaGetErrorString(cudaGetLastError()); return false; }
     stage(7);
     if (prof)

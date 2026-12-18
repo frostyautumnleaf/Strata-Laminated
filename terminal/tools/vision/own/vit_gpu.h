@@ -66,10 +66,27 @@ public:
     // Same contract as VitRef::encode.
     bool encode(const PreparedImage& img, std::vector<float>& rows, int& nx, int& ny, std::string& err);
 
+    // A frame (or the two frames of a pair) the GPU already holds as 8-bit interleaved RGB (a GPU decoder's output, or `put_frame`'s): the patch matrix is
+    // built on the device, with no trip through the host.  The frame sits centred in the w x h picture the tower reads (multiples of patch * merge) and the
+    // rest is black; it must not need resizing (that is what `device_frame_fits` says).  Same result as `encode` of the host picture prepare_frames makes.
+    struct DeviceFrame {
+        const uint8_t* rgb = nullptr;
+        int w = 0, h = 0;
+        size_t pitch = 0;   // bytes from one row to the next
+    };
+    bool encode_device(const DeviceFrame& a, const DeviceFrame* b, int w, int h, std::vector<float>& rows, int& nx, int& ny, std::string& err);
+    // device memory for a decoded frame: `slot` 0 (first frame) or 1 (second), at least `bytes` long, kept between calls; null and `err` when it cannot be had
+    uint8_t* frame_buffer(int slot, size_t bytes, std::string& err);
+    // a host RGB picture (`w` * `h` * 3 bytes) onto the device, into `frame_buffer(slot)`
+    bool put_frame(const uint8_t* host_rgb, int w, int h, int slot, DeviceFrame& out, std::string& err);
+    // the other way (a frame that needs resizing goes to the host path)
+    bool get_frame(const DeviceFrame& f, ImageU8& out, std::string& err);
+
     // Bytes of device memory held now (weights + work buffers).
     size_t device_bytes() const;
 
 private:
+    bool encode_any(const PreparedImage* img, const DeviceFrame* da, const DeviceFrame* db, int w, int h, std::vector<float>& rows, int& nx, int& ny, std::string& err);
     std::unique_ptr<VitGpuImpl> impl_;
 };
 

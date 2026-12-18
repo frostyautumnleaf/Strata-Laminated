@@ -16,6 +16,15 @@ A `video_url` is a clip Strata decodes with ffmpeg.  A live feed has no clip: th
 picture is fewer tokens: 448x256 is about 112 tokens for each pair of frames), paired and labelled `<t seconds>` like any
 decoded video.  The part goes wherever a `video_url` could (a user message).
 
+**On the GPU.**  With the CUDA picture reader (`strata-vision --gpu`, built with nvJPEG: `STRATA_VIT_NVJPEG`, on by default
+when the toolkit has it) a pair of frames whose sides are already multiples of 32 never visits the host: nvJPEG decodes
+the JPEGs on the card and a kernel builds the vision tower's patch matrix from the decoded pixels (`VitGpu::encode_device`).
+The embeddings equal the CPU preparation's to within the decoders' rounding (cosine 0.99999 per token); a 1920x1080 pair
+takes 175 ms instead of 220 ms and ~30 ms of host decoding and preparation is gone.  Frames that need resizing, JPEGs
+nvJPEG does not take, and builds without nvJPEG use the CPU path.  `STRATA_VIT_GPU_FRAMES=0` turns the GPU path off.
+The reader also waits for the card by sleeping (`cudaDeviceScheduleBlockingSync`) instead of spinning a core;
+`STRATA_VIT_SPIN=1` brings the spinning back.
+
 ## `strata_anchors`: resume exactly where the last prompt branched
 
 A recurrent (Gated DeltaNet) layer cannot drop the end of what it has read, so a prompt that changes just before its end

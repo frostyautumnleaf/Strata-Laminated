@@ -7,15 +7,21 @@
 #ifdef STRATA_VIT_GPU
 #include "vit_gpu.h"
 #endif
+#ifdef STRATA_VIT_NVJPEG
+#include "gpu_jpeg.h"
+#endif
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
 #include <memory>
+#include <string>
 #include <thread>
+#include <vector>
 
 namespace strata_vit {
 
@@ -48,6 +54,72 @@ bool parse_encv(const std::string& line, std::string& a, std::string& b, std::st
 
 // The most image tokens one group of a video may be (the app allows up to 16,384 for a picture): the server's budget keeps a group far under it
 constexpr int kVideoGroupMaxTokens = 16384;
+
+#ifdef STRATA_VIT_GPU
+bool read_file_bytes(const std::string& path, std::vector<uint8_t>& buf) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    buf.clear();
+    uint8_t tmp[1 << 16];
+    size_t k;
+    while ((k = std::fread(tmp, 1, sizeof tmp, f)) > 0) buf.insert(buf.end(), tmp, tmp + k);
+    std::fclose(f);
+    return true;
+}
+
+#ifdef STRATA_VIT_NVJPEG
+using GpuJpegPtr = GpuJpeg*;
+#else
+struct GpuJpeg;
+using GpuJpegPtr = GpuJpeg*;
+#endif
+
+// One frame onto the device in `slot`: decoded by nvJPEG when it takes the picture, else by stb_image on the CPU and uploaded.
+bool frame_to_device(VitGpu& gpu, GpuJpegPtr gj, const std::string& path, int slot, VitGpu::DeviceFrame& out, std::string& err) {
+    std::vector<uint8_t> bytes;
+    if (!read_file_bytes(path, bytes)) { err = "cannot read the image " + path; return false; }
+#ifdef STRATA_VIT_NVJPEG
+    if (gj) {
+        int w = 0, h = 0;
+        std::string e;
+        if (gj->size(bytes.data(), bytes.size(), w, h, e)) {
+            uint8_t* d = gpu.frame_buffer(slot, (size_t) w * h * 3, e);
+            if (d && gj->decode(bytes.data(), bytes.size(), d, (size_t) w * 3, e)) {
+                out.rgb = d; out.w = w; out.h = h; out.pitch = (size_t) w * 3;
+                return true;
+            }
+        }
+        // a picture nvJPEG does not take (a progressive or a PNG frame, ...): the CPU decodes it, below
+    }
+#else
+    (void) gj;
+#endif
+    ImageU8 img;
+    if (!image_decode(bytes.data(), bytes.size(), img, err)) return false;
+    return gpu.put_frame(img.rgb.data(), img.w, img.h, slot, out, err);
+}
+
+// Reads a frame or a pair of a video with the GPU: the decoded pictures stay on the device and the tower builds its patch matrix from them there.
+// 1: done (`rows`, `nx`, `ny`); 0: not for this one (it needs resizing, or is too big: the CPU path takes it, with its messages); -1: failed, `err` says why.
+int encode_frames_on_gpu(VitGpu& gpu, GpuJpegPtr gj, const VitGeometry& geo, const std::string& pa, const std::string& pb, std::vector<float>& rows, int& nx, int& ny, std::string& err) {
+    VitGpu::DeviceFrame a, b;
+    if (!frame_to_device(gpu, gj, pa, 0, a, err)) return -1;
+    const bool second = pb != "-";
+    if (second) {
+        if (!frame_to_device(gpu, gj, pb, 1, b, err)) return -1;
+        if (b.w != a.w || b.h != a.h) return 0;
+    }
+    const Size2 t = smart_resize(a.w, a.h, geo.align(), 0, 0);
+    if (t.w <= 0 || t.h <= 0) return 0;
+    // the picture is the frame centred on a black canvas of the target's size: only when the frame needs no resizing (resize_pad_ceil's scale is 1)
+    const double r = std::min((double) t.w / a.w, (double) t.h / a.h);
+    const int nw = std::min(t.w, (int) std::ceil((double) a.w * r)), nh = std::min(t.h, (int) std::ceil((double) a.h * r));
+    if (nw != a.w || nh != a.h) return 0;
+    if ((t.w / geo.align()) * (t.h / geo.align()) > kVideoGroupMaxTokens) return 0;
+    return gpu.encode_device(a, second ? &b : nullptr, t.w, t.h, rows, nx, ny, err) ? 1 : -1;
+}
+#endif
+
 
 }  // namespace
 
@@ -144,6 +216,37 @@ int own_reader_run(const OwnReaderOptions& o) {
             return fail("the vision encoder failed its warm-up (" + err + ")", 1);
     }
 #endif
+#ifdef STRATA_VIT_GPU
+    // Frames of a video are decoded on the GPU (nvJPEG, when this build has it) and their patch matrix built there: the picture never goes through the host.
+    // STRATA_VIT_GPU_FRAMES=0 turns it off (the frames then take the CPU path of a still picture, as before).
+    GpuJpegPtr gj = nullptr;
+#ifdef STRATA_VIT_NVJPEG
+    std::unique_ptr<GpuJpeg> gj_own;
+#endif
+    bool gpu_frames = false;
+    if (gpu && pairs) {
+        const char* sel = std::getenv("STRATA_VIT_GPU_FRAMES");
+        gpu_frames = !(sel && std::string(sel) == "0");
+#ifdef STRATA_VIT_NVJPEG
+        if (gpu_frames) {
+            std::string why;
+            gj_own.reset(new GpuJpeg());
+            if (gj_own->init(why)) {
+                gj = gj_own.get();
+            } else {
+                std::fprintf(stderr, "strata-vision: nvJPEG is not used (%s); frames are decoded on the CPU and the patch matrix is built on the GPU\n", why.c_str());
+                gj_own.reset();
+            }
+        }
+#endif
+        if (gpu_frames)
+            std::fprintf(stderr, "strata-vision: video frames: %s, patch matrix built on the GPU\n",
+#ifdef STRATA_VIT_NVJPEG
+                         gj ? (std::string("decoded on the GPU (nvJPEG, ") + gj->backend() + ")").c_str() :
+#endif
+                         "decoded on the CPU");
+    }
+#endif
     std::printf("READY %d own%s\n", geo.out_dim, pairs ? " video" : "");   // the third word names the reader, the fourth says it reads video (a server that does not look reads only "READY")
     std::fflush(stdout);
 
@@ -164,8 +267,26 @@ int own_reader_run(const OwnReaderOptions& o) {
             continue;
         }
         const auto t0 = clock::now();
+        std::vector<float> rows;
+        int nx = 0, ny = 0;
+        bool encoded = false;
+#ifdef STRATA_VIT_GPU
+        if (video && gpu && gpu_frames) {
+            // the whole of a frame pair on the GPU (decode, patch matrix, tower); 0 = this pair needs the CPU's resizing, -1 = something failed: either way the CPU path below
+            err.clear();
+            const int r = encode_frames_on_gpu(*gpu, gj, geo, img, img2, rows, nx, ny, err);
+            if (r < 0) {
+                std::fprintf(stderr, "strata-vision: the GPU frame path failed (%s); this pair goes the CPU way\n", err.c_str());
+                err.clear();
+            }
+            encoded = r > 0;
+            if (encoded && std::getenv("STRATA_VIT_PROF"))
+                std::fprintf(stderr, "vit-prof: GPU frames: decode + patch matrix + tower %.2f ms\n", std::chrono::duration<double, std::milli>(clock::now() - t0).count());
+        }
+#endif
         ImageU8 src, src2;
         PreparedImage prep;
+        if (!encoded) {
         if (!image_load_file(img, src, err)) { std::printf("ERR cannot read the image %s\n", img.c_str()); std::fflush(stdout); continue; }
         if (video) {
             const bool second = img2 != "-";
@@ -189,11 +310,10 @@ int own_reader_run(const OwnReaderOptions& o) {
             std::fflush(stdout);
             continue;
         }
-        std::vector<float> rows;
-        int nx = 0, ny = 0;
         if (std::getenv("STRATA_VIT_PROF"))
             std::fprintf(stderr, "vit-prof: read + decode + prepare %.2f ms\n", std::chrono::duration<double, std::milli>(clock::now() - t0).count());
         if (!encode(prep, rows, nx, ny, err)) { std::printf("ERR the vision encoder failed (%s)\n", err.c_str()); std::fflush(stdout); continue; }
+        }
         const int n = nx * ny;
         FILE* f = std::fopen(out.c_str(), "wb");
         if (!f) { std::printf("ERR cannot write %s\n", out.c_str()); std::fflush(stdout); continue; }
