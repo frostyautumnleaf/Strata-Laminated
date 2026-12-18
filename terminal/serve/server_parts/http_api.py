@@ -648,7 +648,7 @@ def check_request_sampling(req) -> None:
 
 
 # the API's model name per model family (the GGUF architecture, "arch" in the config) when the config names none
-FAMILY_MODEL_NAMES = {"qwen4exp": "qwen3.8-flash-next", "qwen35moe": "qwen3.6-35b-a3b", "hy4-flash": "hy4-flash", "qwen4exp_q4_lite": "qwen4-35b-a3b"}
+FAMILY_MODEL_NAMES = {"qwen4exp": "qwen3.8-flash-next", "qwen35moe": "qwen3.6-35b-a3b", "qwen35": "qwen3.5", "hy4-flash": "hy4-flash", "qwen4exp_q4_lite": "qwen4-35b-a3b"}
 
 
 # The sampling each model card recommends ("Best Practices"), used when neither the request, the Chat settings nor the
@@ -668,6 +668,8 @@ MODEL_CARD_SAMPLING = {
     "ling32": {"thinking": {"temperature": 0.6, "top_p": 0.95, "top_k": 20},
                "instruct": {"temperature": 0.6, "top_p": 0.95, "top_k": 20}},
 }
+# Qwen3.5 dense (arch qwen35, 0.8B to 27B): the same card sampling as Qwen3.6
+MODEL_CARD_SAMPLING["qwen35"] = MODEL_CARD_SAMPLING["qwen35moe"]
 # Qwen4-35B-A3B (arch qwen4exp_q4_lite; serve/qwen4_dialect.py SAMPLING_THINKING / SAMPLING_NON_THINKING): thinking 1.0 / 0.95 / 20, non-thinking 0.7 / 0.8 / 20 with presence penalty 1.5
 MODEL_CARD_SAMPLING["qwen4exp_q4_lite"] = {"thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 20},
                                            "instruct": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5}}

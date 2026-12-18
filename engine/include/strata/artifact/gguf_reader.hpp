@@ -866,6 +866,39 @@ inline std::string check_architecture_qwen35moe(const GgufFile& g) {
     return {};
 }
 
+/// Qwen3.5 dense (arch `qwen35`: 0.8B, 2B, 4B, 9B, 27B): the same layer pattern as qwen35moe with a plain SwiGLU feed-forward
+/// (`qwen35.feed_forward_length`) in place of the routed experts.  Every key the geometry is read from must be present.
+inline std::string check_architecture_qwen35dense(const GgufFile& g) {
+    static const char* const scalar_keys[] = {
+        "qwen35.block_count", "qwen35.embedding_length", "qwen35.feed_forward_length",
+        "qwen35.attention.key_length", "qwen35.attention.value_length",
+        "qwen35.ssm.conv_kernel", "qwen35.ssm.state_size", "qwen35.ssm.group_count", "qwen35.ssm.time_step_rank",
+        "qwen35.ssm.inner_size", "qwen35.full_attention_interval",
+    };
+    for (const char* k : scalar_keys) {
+        const MetaValue* v = g.get(k);
+        if (!v) return std::string("missing ") + k;
+        if (!v->is_num()) return std::string(k) + " is not a number";
+    }
+    const MetaValue* nl = g.get("qwen35.block_count");
+    const int64_t block_count = (int64_t) nl->u;
+    if (block_count <= 0) return "qwen35.block_count must be positive";
+    int64_t n_mtp = 0;
+    if (const MetaValue* mtp = g.get("qwen35.nextn_predict_layers")) {
+        if (!mtp->is_num()) return "qwen35.nextn_predict_layers is not a number";
+        if (mtp->u >= nl->u) return "qwen35.nextn_predict_layers is not smaller than qwen35.block_count";
+        n_mtp = (int64_t) mtp->u;
+    }
+    const int64_t interval = (int64_t) g.get("qwen35.full_attention_interval")->u;
+    if (interval < 2) return "qwen35.full_attention_interval must be at least 2 (the GDN / attention pattern)";
+    int64_t hc = 0, hkv = 0;
+    std::string err = read_qwen35moe_layer_int(g, "qwen35.attention.head_count", block_count, n_mtp, interval, hc);
+    if (!err.empty()) return err;
+    err = read_qwen35moe_layer_int(g, "qwen35.attention.head_count_kv", block_count, n_mtp, interval, hkv);
+    if (!err.empty()) return err;
+    return {};
+}
+
 /// Require the metadata keys used to construct the hy4-flash geometry.
 inline std::string check_architecture_hy4_flash(const GgufFile& g) {
     static const char* const nums[] = {
@@ -1147,6 +1180,7 @@ inline std::string check_architecture(const GgufFile& f) {
     if (!arch) return "missing general.architecture";
     const ModelFamily family = model_family_from_arch(arch->s);
     if (family == ModelFamily::Qwen35Moe) return check_architecture_qwen35moe(f);
+    if (family == ModelFamily::Qwen35Dense) return check_architecture_qwen35dense(f);
     if (family == ModelFamily::Hy4Flash) return check_architecture_hy4_flash(f);
     core::ModelGeometry g;   // anything else is refused by name by read_geometry
     std::string err = read_geometry(f, g);

@@ -1286,6 +1286,7 @@ struct Mat {
 
 struct Layer {
     bool attn = false;
+    bool dense = false;   // Qwen3.5 dense: ffn_gate / ffn_up / ffn_down (held in sh_gate / sh_up / sh_down), no router, no experts
     const float *attn_norm = nullptr, *post_norm = nullptr;
     // GDN
     Mat qkv, zg, ssm_out;
@@ -1311,6 +1312,7 @@ struct Layer {
 
 struct Model {
     strata::core::ModelGeometry g;
+    bool dense = false;                        // Qwen3.5 dense (arch qwen35): no routed experts
     std::shared_ptr<strata::GgufModel> file;   // kept mapped: the experts are placed after the engine's buffers
     bool hybrid = false;                       // not every expert fits in VRAM: slots + the CPU pool
     // the packed Q8_0 decode copies (gguf weights, packed copy, bytes): given back when that lets every expert fit
@@ -1382,6 +1384,105 @@ float f16_to_f32(uint16_t h) {
     return f;
 }
 
+/// A weight matrix stored as F32 / F16 / BF16 (the sensitive tensors of Unsloth's UD-Q8_K_XL files, and every matrix of
+/// a plain F16 / BF16 GGUF) re-quantized to Q8_0, the one dense format this engine's decode kernels and prompt GEMMs take:
+/// 32 values share an fp16 scale (amax / 127) and keep int8.  Rows of n_in values, n_in a multiple of 32.  The error is
+/// that of any Q8_0 file (about 0.4% of a weight): small beside the 16-bit original's own rounding noise in a 4-8 bit model.
+bool is_wide_float(int type) { return type == 0 || type == 1 || type == 30; }
+
+/// One 16-bit float read at `p` as f32 (F32 type 0, F16 type 1, BF16 type 30).
+std::vector<uint8_t> wide_to_q8_0(const uint8_t* src, int type, int64_t n_in, int64_t n_out) {
+    const size_t bytes_per = type == 0 ? 4 : 2;
+    const size_t nb_row = (size_t) n_in / 32;
+    std::vector<uint8_t> out((size_t) n_out * nb_row * 34);
+    const unsigned hw = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+    auto work = [&](int64_t r0, int64_t r1) {
+        for (int64_t r = r0; r < r1; ++r) {
+            const uint8_t* row = src + (size_t) r * (size_t) n_in * bytes_per;
+            for (size_t b = 0; b < nb_row; ++b) {
+                float v[32];
+                float amax = 0.f;
+                for (int j = 0; j < 32; ++j) {
+                    const size_t i = b * 32 + (size_t) j;
+                    float x;
+                    if (type == 0) std::memcpy(&x, row + 4 * i, 4);
+                    else {
+                        const uint16_t u = (uint16_t) (row[2 * i] | (row[2 * i + 1] << 8));
+                        x = type == 30 ? bf16_to_f32(u) : f16_to_f32(u);
+                    }
+                    v[j] = x;
+                    amax = std::max(amax, std::fabs(x));
+                }
+                const float d = amax / 127.f;
+                const float id = d != 0.f ? 1.f / d : 0.f;
+                uint8_t* o = out.data() + ((size_t) r * nb_row + b) * 34;
+                // the scale as an IEEE half (round to nearest even through float bits)
+                uint32_t fb;
+                std::memcpy(&fb, &d, 4);
+                uint16_t h;
+                {
+                    const uint32_t sign = (fb >> 16) & 0x8000u;
+                    int32_t ex = (int32_t) ((fb >> 23) & 0xff) - 127 + 15;
+                    uint32_t mant = fb & 0x7fffffu;
+                    if (d == 0.f) h = (uint16_t) sign;
+                    else if (ex >= 31) h = (uint16_t) (sign | 0x7bffu);
+                    else if (ex <= 0) {
+                        if (ex < -10) h = (uint16_t) sign;
+                        else {
+                            mant |= 0x800000u;
+                            const uint32_t sh = (uint32_t) (14 - ex);
+                            uint32_t hm = mant >> sh;
+                            const uint32_t rem = mant & ((1u << sh) - 1), half = 1u << (sh - 1);
+                            if (rem > half || (rem == half && (hm & 1))) ++hm;
+                            h = (uint16_t) (sign | hm);
+                        }
+                    } else {
+                        uint32_t hm = mant >> 13;
+                        const uint32_t rem = mant & 0x1fffu;
+                        uint16_t hh = (uint16_t) (sign | ((uint32_t) ex << 10) | hm);
+                        if (rem > 0x1000u || (rem == 0x1000u && (hm & 1))) ++hh;
+                        h = hh;
+                    }
+                }
+                // quantize with the scale the kernels will read back (the half's value)
+                const float dq = f16_to_f32(h);
+                const float idq = dq != 0.f ? 1.f / dq : 0.f;
+                (void) id;
+                o[0] = (uint8_t) (h & 0xff);
+                o[1] = (uint8_t) (h >> 8);
+                for (int j = 0; j < 32; ++j) {
+                    const float q = std::nearbyint(v[j] * idq);
+                    o[2 + j] = (uint8_t) (int8_t) std::max(-127.f, std::min(127.f, q));
+                }
+            }
+        }
+    };
+    std::vector<std::thread> th;
+    const int64_t per = (n_out + (int64_t) hw - 1) / (int64_t) hw;
+    for (unsigned t = 0; t < hw; ++t) {
+        const int64_t r0 = (int64_t) t * per, r1 = std::min<int64_t>(n_out, r0 + per);
+        if (r0 < r1) th.emplace_back(work, r0, r1);
+    }
+    for (auto& t : th) t.join();
+    return out;
+}
+
+/// An F16 table as BF16 (round to nearest even): the token embedding's lookup reads BF16 and the K-quants, not F16.
+std::vector<uint8_t> f16_to_bf16_table(const uint8_t* src, size_t n) {
+    std::vector<uint8_t> out(n * 2);
+    for (size_t i = 0; i < n; ++i) {
+        const float x = f16_to_f32((uint16_t) (src[2 * i] | (src[2 * i + 1] << 8)));
+        uint32_t u;
+        std::memcpy(&u, &x, 4);
+        const uint32_t lsb = (u >> 16) & 1u;
+        u += 0x7fffu + lsb;
+        const uint16_t b = (uint16_t) (u >> 16);
+        out[2 * i] = (uint8_t) (b & 0xff);
+        out[2 * i + 1] = (uint8_t) (b >> 8);
+    }
+    return out;
+}
+
 /// A tensor as f32 on the device (F32 as it is, BF16 / F16 widened).
 float* upload_f32(const strata::TensorInfo& t, const uint8_t* src) {
     std::vector<float> h((size_t) t.elements());
@@ -1420,8 +1521,9 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
     m.file = std::make_shared<strata::GgufModel>(strata::GgufModel::open(path));
     const strata::GgufModel& gm = *m.file;
     if (!strata::core::geometry_from_gguf(gm.meta(), m.g, m.top_k, err)) return false;
-    if (m.g.family != strata::ModelFamily::Qwen35Moe) {
-        err = "strata-q36 runs Qwen3.6-35B-A3B (qwen35moe) files only";
+    m.dense = m.g.family == strata::ModelFamily::Qwen35Dense;
+    if (m.g.family != strata::ModelFamily::Qwen35Moe && !m.dense) {
+        err = "strata-q36 runs Qwen3.6-35B-A3B (qwen35moe) and dense Qwen3.5 (qwen35) files only";
         return false;
     }
     size_t checked = 0;
@@ -1431,7 +1533,7 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
         err = "a geometry this driver's kernels do not take (head 256, state 128, conv 4, <= 512 experts, top-k <= 15)";
         return false;
     }
-    const std::string p = "qwen35moe.";
+    const std::string p = m.dense ? "qwen35." : "qwen35moe.";
     if (const strata::MetaValue* v = gm.meta().get(p + "attention.layer_norm_rms_epsilon")) m.eps = (float) v->num();
     if (const strata::MetaValue* v = gm.meta().get(p + "rope.freq_base")) m.rope_base = (float) v->num();
     if (const strata::MetaValue* v = gm.meta().get(p + "rope.dimension_count")) m.n_rot = (int) v->u;
@@ -1457,21 +1559,29 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
         w.type = (int) t->type;
         w.n_in = (int) t->shape[0];
         w.n_out = (int) t->shape[1];
+        const uint8_t* src = gm.shard(s).tensor_data(*t);
+        uint64_t nb = strata::tensor_payload_bytes(*t);
+        std::vector<uint8_t> wide;   // an F32 / F16 / BF16 matrix, as Q8_0 (see wide_to_q8_0)
+        if (is_wide_float(w.type) && w.n_in % 32 == 0) {
+            wide = wide_to_q8_0(src, w.type, w.n_in, w.n_out);
+            src = wide.data();
+            nb = wide.size();
+            w.type = 8;
+        }
         if (!K::native_mmvq_supported(w.type)) {
             std::fprintf(stderr, "strata-q36: %s is %s, which the native MMVQ does not take\n", name.c_str(), t->type_name());
             std::exit(1);
         }
-        const uint64_t nb = strata::tensor_payload_bytes(*t);
         uint8_t* d = nullptr;
         CK(cudaMalloc(&d, nb));
-        CK(cudaMemcpy(d, gm.shard(s).tensor_data(*t), nb, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d, src, nb, cudaMemcpyHostToDevice));
         bytes += nb;
         w.d = d;
         // STRATA_Q8_PACKED (on by default here): the lossless qs / d plane copy the Q8_0 decode kernels read instead,
         // bitwise the same outputs
         if (w.type == 8 && K::native_q8_0_packed_enabled() && K::native_q8_0_packed_eligible(w.n_in, w.n_out)) {
             std::vector<uint8_t> packed(nb);
-            K::native_q8_0_pack_host(gm.shard(s).tensor_data(*t), packed.data(), w.n_in, w.n_out);
+            K::native_q8_0_pack_host(src, packed.data(), w.n_in, w.n_out);
             uint8_t* pd = nullptr;
             CK(cudaMalloc(&pd, nb));
             CK(cudaMemcpy(pd, packed.data(), nb, cudaMemcpyHostToDevice));
@@ -1510,6 +1620,13 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
             y.wo = mat(L(l, "attn_output.weight"));
             y.q_norm = f32(L(l, "attn_q_norm.weight"));
             y.k_norm = f32(L(l, "attn_k_norm.weight"));
+        }
+        if (m.dense) {
+            y.dense = true;
+            y.sh_gate = mat(L(l, "ffn_gate.weight"));
+            y.sh_up = mat(L(l, "ffn_up.weight"));
+            y.sh_down = mat(L(l, "ffn_down.weight"));
+            continue;
         }
         y.router = f32(L(l, "ffn_gate_inp.weight"));
         y.sh_gate = mat(L(l, "ffn_gate_shexp.weight"));
@@ -1554,16 +1671,28 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
         m.mtp_shnorm = f32(L(l, "nextn.shared_head_norm.weight"));
     }
     m.out_norm = f32("output_norm.weight");
-    m.head = mat("output.weight");
+    {
+        size_t hs = 0;
+        // a file with no output.weight ties the head to the embedding (the dense Qwen3.5 files)
+        m.head = mat(gm.find("output.weight", &hs) != nullptr ? "output.weight" : "token_embd.weight");
+    }
     {
         size_t s = 0;
         const strata::TensorInfo* t = find("token_embd.weight", s);
         m.embd_type = (int) t->type;
+        const uint8_t* esrc = gm.shard(s).tensor_data(*t);
+        uint64_t nb = strata::tensor_payload_bytes(*t);
+        std::vector<uint8_t> bf;   // an F16 table, as BF16 (the lookup kernel reads BF16, not F16)
+        if (m.embd_type == 1) {
+            bf = f16_to_bf16_table(esrc, (size_t) t->elements());
+            esrc = bf.data();
+            nb = bf.size();
+            m.embd_type = 30;
+        }
         m.embd_row = row_bytes(m.embd_type, (int64_t) t->shape[0]);
-        const uint64_t nb = strata::tensor_payload_bytes(*t);
         uint8_t* d = nullptr;
         CK(cudaMalloc(&d, nb));
-        CK(cudaMemcpy(d, gm.shard(s).tensor_data(*t), nb, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d, esrc, nb, cudaMemcpyHostToDevice));
         m.embd = d;
         bytes += nb;
     }
@@ -1582,12 +1711,14 @@ void expert_blob(const Layer& L, int64_t e, uint8_t* dst) {
 
 // ------------------------------------------------------------------------------------------------ the engine
 float* dalloc(size_t n) {
+    n = std::max<size_t>(n, 1);   // (a dense model has no experts: the expert buffers are one element, never null)
     float* p = nullptr;
     CK(cudaMalloc(&p, n * 4));
     CK(cudaMemset(p, 0, n * 4));
     return p;
 }
 template <class T> T* dalloc_t(size_t n) {
+    n = std::max<size_t>(n, 1);
     T* p = nullptr;
     CK(cudaMalloc(&p, n * sizeof(T)));
     CK(cudaMemset(p, 0, n * sizeof(T)));
@@ -2038,7 +2169,7 @@ struct Engine {
             std::exit(1);
         }
         att_s = dalloc(kAttScoreFloats);
-        sk_part = dalloc((size_t) kSplitK * T * (g.n_expert + 1));
+        sk_part = dalloc((size_t) kSplitK * T * (size_t) std::max<int64_t>(g.n_expert + 1, 257));   // (257: the router's width; alpha / beta and the gate are narrower)
         att_p16 = dalloc_t<__half>(kAttScoreFloats);
         k16 = dalloc_t<__half>((size_t) g.n_head_kv * ctx * g.head_dim);
         v16 = dalloc_t<__half>((size_t) g.n_head_kv * ctx * g.head_dim);
@@ -2061,15 +2192,16 @@ struct Engine {
             }
         // the route of each layer (q36_layer_route): fused > our int8 kernels (STRATA_EXPERT_I8=1) > MMQ > our int8 kernels > the grouped kernels.  A build without MMQ reads an unset
         // STRATA_EXPERT_I8 as 1 (the standalone engine does not link prefill.cpp's start-up list, so it tells the kernel library itself).
+        const bool dense_m = m->dense;   // no experts: none of the expert routes below applies
         const bool mmq_free = !MMQ::built();
-        if (mmq_free) K::native_expert_i8_set_mmq_free();
+        if (mmq_free && !dense_m) K::native_expert_i8_set_mmq_free();
         const int i8_raw = K::i8_switch_parse(std::getenv("STRATA_EXPERT_I8"));
         i8_on.assign(n_state, 0);
         i8_few = K::native_expert_i8_few_rows_limit();
         use_pf = true;
         bool any_mmq = false;
         size_t n_fused = 0, n_grouped = 0;
-        for (size_t i = 0; i < n_state; ++i) {
+        for (size_t i = 0; i < n_state && !dense_m; ++i) {
             const Layer& Li = layer_at((int) i);
             const bool mmq_takes = !fused_on[i] && mmq_avail && mmq_ok(Li);
             const K::Q36Route r = K::q36_layer_route(fused_on[i] != 0, i8_raw, mmq_free, mmq_takes, !fused_on[i] && K::native_expert_i8_supported(Li.L));
@@ -2080,7 +2212,7 @@ struct Engine {
             n_fused += fused_on[i] ? 1 : 0;
             n_i8 += i8_on[i];
         }
-        use_pf = K::q36_prompt_path_ok((int) n_state, (int) n_grouped);
+        use_pf = !dense_m && K::q36_prompt_path_ok((int) n_state, (int) n_grouped);
         if (!use_pf) {   // a layer has no route faster than the grouped kernels: every prompt chunk on the native grouped kernels, as before
             std::fill(fused_on.begin(), fused_on.end(), 0);
             std::fill(i8_on.begin(), i8_on.end(), 0);
@@ -2124,7 +2256,9 @@ struct Engine {
             mq_gu = dalloc((size_t) ne * 2 * FF);
             mq_h = dalloc((size_t) ne * FF);
         }
-        if (n_i8 > 0)
+        if (dense_m)
+            std::fprintf(stderr, "strata-q36: dense Qwen3.5: %zu layers, a SwiGLU feed-forward of %lld in each (no experts)\n", n_state, (long long) g.n_ff);
+        else if (n_i8 > 0)
             std::fprintf(stderr, "strata-q36: prompt experts: %zu of %zu layers on the fused int8 kernels, %zu on our int8 kernels, %zu on MMQ (int8)\n", n_fused, n_state, n_i8,
                          n_state - n_fused - n_i8);
         else if (n_fused == n_state)
@@ -2785,6 +2919,30 @@ struct Engine {
         }
     }
 
+    /// A dense Qwen3.5 layer's feed-forward: y = down(silu(gate(h)) * up(h)) on the layer's input h = rms(x) * post_norm (add_rms_post
+    /// has made it, and for T <= kGemmT its q8_1 image in xq), then x += y and hout = rms(x) * wn.  The same projections and the same
+    /// SwiGLU kernels the MoE layers' shared expert runs.
+    void dense_ffn(const Layer& L, int T, const float* wn, float* hout) {
+        const int N = (int) m->g.n_embd, FS = (int) m->g.n_ff_shexp;
+        if (T > kGemmT) {
+            k_to_f16<<<grid1((int64_t) N * T), kThreads, 0, st>>>(h, x16, (int64_t) N * T);
+            apply(L.sh_gate, xq, sg, T);
+            apply(L.sh_up, xq, su, T);
+            k_swiglu<<<grid1((int64_t) T * FS), kThreads, 0, st>>>(sg, su, shh, (int64_t) T * FS);
+            mm(L.sh_down, shh, sy, T);
+        } else {
+            if (!xq_post) quant(h, N, T, xq);
+            apply(L.sh_gate, xq, sg, T);
+            apply(L.sh_up, xq, su, T);
+            il_stale(q8);
+            K::native_swiglu_quantize_q8_1(sg, su, q8, FS, T, st);
+            mmq(L.sh_down, q8, sy, T);
+        }
+        xq_post = false;
+        xq_ready = false;
+        k_add_rms<<<T, kThreads, 0, st>>>(x, sy, wn, hout, N, m->eps);
+    }
+
     /// One layer for T rows: x (the residual) += mixer(h); then MoE; x += moe; `hout` = rms(x) * wn (the next norm).
     /// `li` indexes the layer's state; positions *dpos .. + T - 1 (device), p0 the same on the host (eager grids);
     /// `verify`: a verify window - the GDN state is read, not written (commit() writes it for the kept rows).
@@ -2973,6 +3131,10 @@ struct Engine {
             mm(L.wo, att, y, T);
         }
         add_rms_post(L, T);
+        if (L.dense) {
+            dense_ffn(L, T, wn, hout);
+            return;
+        }
         // routed experts (one token: the router and the shared expert's gate in one product, the gate its last row)
         const bool one = T == 1;
         // a decode batch of up to 8 rows takes the router and the shared expert's gate in one product too (rows of 257) when the fused
@@ -4350,6 +4512,7 @@ static bool open_peer_tier(Model& m, Engine& E, int64_t keep0, std::string& err)
 }
 
 bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid_t, int slots, std::string& err) {
+    if (m.dense) return true;   // a dense Qwen3.5 file has no experts to place
     // --peer-device: the second card's tier opens further down, once card 0's slots are known (the split rule puts
     // card 0 first), and before the host arena registers its pages.
     const auto t0 = Clock::now();

@@ -4080,7 +4080,7 @@ int main(int argc, char** argv) {
             // not readable here: the normal path below reports it
         }
 #if defined(STRATA_HAVE_QWEN35)
-        if (family == strata::ModelFamily::Qwen35Moe) return strata::qwen35::run(argc, argv);
+        if (family == strata::ModelFamily::Qwen35Moe || family == strata::ModelFamily::Qwen35Dense) return strata::qwen35::run(argc, argv);
 #endif
 #if defined(STRATA_HAVE_HY4_FLASH)
         if (family == strata::ModelFamily::Hy4Flash) return strata::hy4_flash::run(argc, argv);
