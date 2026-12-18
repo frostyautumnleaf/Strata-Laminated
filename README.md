@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-<h3 align="center">Strata Laminated</h3>
+<h3 align="center">Strata Autumn Edition</h3>
 <p align="center">Run powerful AI on your own computer. A fork of <a href="https://github.com/Niko1221/Strata">Strata</a>.</p>
 
 <p align="center">
