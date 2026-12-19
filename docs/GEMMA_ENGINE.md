@@ -24,6 +24,16 @@ python terminal/serve/server.py --engine strata --config ~/gemma-run/run.json
   multiple of 48 pixels (Catmull-Rom) and the template's `<|image|>` expands to `<|image>` + N x `<|image|>` + `<image|>`.
 * Layers split over cards by free memory (`--gpu 0,1,2`, `--layer-split a,b,c`); Gemma 4 stays on one card because of the shared K/V.
 
+## LoRA adapters (`--lora FILE [--lora-scale F]`)
+
+An ordinary LoRA adapter GGUF (llama.cpp's format: `general.type=adapter`, `blk.N.<module>.weight.lora_a/_b`, `adapter.lora.alpha`; an Autumn Conditioning `adapter.gguf` is one) is applied
+to the attention (`attn_q/k/v/output`) and feed-forward (`ffn_gate/up/down`) weights, on the GPU, next to the quantized weights (they are not merged).  Its scale is alpha/rank times
+`--lora-scale`.  The adapter must be made for the same architecture; a tensor the engine cannot apply (vision tower, other modules) is an error, not silently left out.  Rank 64 at most.
+On a looped model (`--loop-adapter`) the LoRA acts on every pass of a layer, and the two adapters of a module are stacked into one of the sum of their ranks.
+Checked against llama.cpp with the same adapter (an Autumn Conditioning computer-use adapter, 28 prompt tokens, Q8_K_XL): the adapter changes the logits by 13.0% in both engines;
+the engine's difference from llama.cpp is 2.06% with the adapter and 1.98% without, and the top five tokens of the last position are identical.
+The `INFO` line says `lora=1`.  Pictures are not touched (the adapter is for the language model).  The vision path of an adapter that was trained with picture rows is the same as without it.
+
 ## Serve side
 
 `serve/gemma_kind.py` (kind, end tokens `<turn|>` 106, `<eos>` 1, `<|tool_response>` 50), `serve/gemma_dialect.py` (thought channel -> reasoning, `<|tool_call>call:NAME{...}<tool_call|>` ->

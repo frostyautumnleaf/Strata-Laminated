@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cuda_runtime.h>
+#include <set>
 
 namespace strata::gemma {
 
@@ -115,6 +116,8 @@ struct Engine::Impl {
     std::vector<int> pos_host;
     // looped model
     std::unique_ptr<GgufFile> lf;
+    std::unique_ptr<GgufFile> af;        // an ordinary LoRA adapter (--lora)
+    std::set<std::string> lora_left;     // the adapter's tensors nobody has taken yet (all must be applied)
     int core0 = 0, core1 = 0, loop_T = 1, run_T = 1;
     std::vector<char> is_copy;           // virtual layers that only the second pass uses
     int P(int il) const { return c.phys.empty() ? il : c.phys[il]; }
@@ -175,22 +178,55 @@ struct Engine::Impl {
         run_T = o.loop_passes > 0 ? std::min(o.loop_passes, loop_T) : loop_T;
         return true;
     }
+    // The adapters of one module of virtual layer `il`: the loop file's (keyed by the virtual layer) and the plain LoRA's (keyed by the physical layer, so it
+    // acts on every pass).  Both present: their ranks are stacked into one adapter, (B1*s1 | B2*s2) (A1 ; A2), which is the sum of the two.
     bool load_lo(Gpu& gp, int il, const char* mod, int K, int N, Lo& lo, std::string& err) {
-        const std::string base = "blk." + std::to_string(il) + "." + mod + ".weight";
-        const TensorInfo *ta = lf->tensor(base + ".lora_a"), *tb = lf->tensor(base + ".lora_b");
-        if (!ta && !tb) return true;
-        if (!ta || !tb) { err = "loop file: " + base + " has one half of an adapter only"; return false; }
-        const int r = static_cast<int>(ta->ne[1]);
-        if (static_cast<int>(ta->ne[0]) != K || static_cast<int>(tb->ne[1]) != N || static_cast<int>(tb->ne[0]) != r || r > 64) { err = "loop file: adapter shape mismatch on " + base; return false; }
-        std::vector<float> a(static_cast<size_t>(r) * K), bb(static_cast<size_t>(N) * r);
-        dequant_row(ta->type, ta->data, a.size(), a.data());
-        dequant_row(tb->type, tb->data, bb.size(), bb.data());
-        CK(cudaMalloc(&lo.A, a.size() * 4)); CK(cudaMalloc(&lo.B, bb.size() * 4));
+        struct Part { std::vector<float> a, b; int r = 0; float scale = 1.f; };
+        std::vector<Part> parts;
+        auto take = [&](const GgufFile* g, const char* what, int layer, double alpha, float mul, bool mark) -> bool {
+            const std::string base = "blk." + std::to_string(layer) + "." + mod + ".weight";
+            const TensorInfo *ta = g->tensor(base + ".lora_a"), *tb = g->tensor(base + ".lora_b");
+            if (!ta && !tb) return true;
+            if (!ta || !tb) { err = std::string(what) + ": " + base + " has one half of an adapter only"; return false; }
+            const int r = static_cast<int>(ta->ne[1]);
+            if (static_cast<int>(ta->ne[0]) != K || static_cast<int>(tb->ne[1]) != N || static_cast<int>(tb->ne[0]) != r || r > 64) {
+                err = std::string(what) + ": adapter shape mismatch on " + base + " (is it made for this model?)";
+                return false;
+            }
+            Part p;
+            p.r = r;
+            p.a.resize(static_cast<size_t>(r) * K); p.b.resize(static_cast<size_t>(N) * r);
+            dequant_row(ta->type, ta->data, p.a.size(), p.a.data());
+            dequant_row(tb->type, tb->data, p.b.size(), p.b.data());
+            p.scale = static_cast<float>(alpha > 0 ? alpha : r) / r * mul;
+            parts.push_back(std::move(p));
+            if (mark) { lora_left.erase(base + ".lora_a"); lora_left.erase(base + ".lora_b"); }
+            return true;
+        };
+        if (lf && !take(lf.get(), "loop file", il, lf->num("loop.alpha", -1), 1.f, false)) return false;
+        if (af && !take(af.get(), "LoRA", P(il), af->num("adapter.lora.alpha", -1), o.lora_scale, true)) return false;
+        if (parts.empty()) return true;
+        int R = 0;
+        for (const auto& p : parts) R += p.r;
+        if (R > 64) { err = "the adapters together have rank " + std::to_string(R) + " (the engine takes 64 at most)"; return false; }
+        std::vector<float> A, B;
+        float scale = 1.f;
+        if (parts.size() == 1) { A = std::move(parts[0].a); B = std::move(parts[0].b); scale = parts[0].scale; }
+        else {
+            B.assign(static_cast<size_t>(N) * R, 0.f);
+            int off = 0;
+            for (const auto& p : parts) {
+                A.insert(A.end(), p.a.begin(), p.a.end());
+                for (int n = 0; n < N; ++n) for (int j = 0; j < p.r; ++j) B[static_cast<size_t>(n) * R + off + j] = p.b[static_cast<size_t>(n) * p.r + j] * p.scale;
+                off += p.r;
+            }
+        }
+        CK(cudaMalloc(&lo.A, A.size() * 4)); CK(cudaMalloc(&lo.B, B.size() * 4));
         gp.allocs.push_back(lo.A); gp.allocs.push_back(lo.B);
-        CK(cudaMemcpy(lo.A, a.data(), a.size() * 4, cudaMemcpyHostToDevice));
-        CK(cudaMemcpy(lo.B, bb.data(), bb.size() * 4, cudaMemcpyHostToDevice));
-        lo.r = r;
-        lo.scale = static_cast<float>(lf->num("loop.alpha", r)) / r;
+        CK(cudaMemcpy(lo.A, A.data(), A.size() * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(lo.B, B.data(), B.size() * 4, cudaMemcpyHostToDevice));
+        lo.r = R;
+        lo.scale = scale;
         return true;
     }
 
@@ -284,12 +320,12 @@ struct Engine::Impl {
                 if (s) { float v; dequant_row(s->type, s->data, 1, &v); L.out_scale = v; }
             }
             }
-            if (lf) {
+            if (lf || af) {
                 const int E_ = c.n_embd, QD = c.n_head * c.head_dim[il], KD = c.n_kv * c.head_dim[il], FF = c.n_ff[il];
                 if (!load_lo(gp, il, "attn_q", E_, QD, L.lq, err) || !load_lo(gp, il, "attn_output", QD, E_, L.lo, err) || !load_lo(gp, il, "ffn_gate", E_, FF, L.lg, err) ||
                     !load_lo(gp, il, "ffn_up", E_, FF, L.lu, err) || !load_lo(gp, il, "ffn_down", FF, E_, L.ld, err)) return false;
                 if (own && (!load_lo(gp, il, "attn_k", E_, KD, L.lk, err) || !load_lo(gp, il, "attn_v", E_, KD, L.lv, err))) return false;
-                if (const TensorInfo* gt = lf->tensor("blk." + std::to_string(il) + ".loop_gate.weight")) {
+                if (const TensorInfo* gt = lf ? lf->tensor("blk." + std::to_string(il) + ".loop_gate.weight") : nullptr) {
                     std::vector<float> h(gt->elements());
                     dequant_row(gt->type, gt->data, h.size(), h.data());
                     if (static_cast<int>(h.size()) != E_) { err = "loop gate size"; return false; }
@@ -309,7 +345,8 @@ struct Engine::Impl {
         const size_t E = static_cast<size_t>(c.n_embd), QH = static_cast<size_t>(c.n_head) * c.max_hd(), KH = static_cast<size_t>(c.n_kv) * c.max_hd(), FF = static_cast<size_t>(c.max_ff());
         const size_t kmax = std::max({E, QH, FF});
         const size_t PLw = static_cast<size_t>(c.ple_dim) * (c.phys.empty() ? c.n_layers : c.n_phys);
-        if (lf && (!alloc(gp, gp.xin, N * E, err) || !alloc(gp, gp.lt, N * 64, err))) return false;
+        if (lf && !alloc(gp, gp.xin, N * E, err)) return false;
+        if ((lf || af) && !alloc(gp, gp.lt, N * 64, err)) return false;
         if (!alloc(gp, gp.x, N * E, err) || !alloc(gp, gp.xn, N * E, err) || !alloc(gp, gp.tmp, N * E, err) || !alloc(gp, gp.q, N * QH, err) || !alloc(gp, gp.k, N * KH, err) ||
             !alloc(gp, gp.v, N * KH, err) || !alloc(gp, gp.att, N * QH, err) || !alloc(gp, gp.ffg, N * FF, err) || !alloc(gp, gp.ffu, N * FF, err) ||
             !alloc(gp, gp.xq, N * kmax / 32, err) || !alloc(gp, gp.pos, N, err) || !alloc(gp, gp.part, static_cast<size_t>(c.n_head) * (c.max_hd() + 2) * 512, err)) return false;
@@ -522,10 +559,14 @@ bool Engine::set_passes(int n) {
 int Engine::passes() const { return p_->lf ? p_->run_T : 1; }
 int Engine::max_passes() const { return p_->lf ? p_->loop_T : 1; }
 std::string Engine::loop_info() const {
-    if (!p_->lf) return std::string();
-    char b[96];
-    snprintf(b, sizeof b, " loop_passes=%d loop_max_passes=%d loop_core=%d-%d", p_->run_T, p_->loop_T, p_->core0, p_->core1 - 1);
-    return b;
+    std::string out;
+    if (p_->lf) {
+        char b[96];
+        snprintf(b, sizeof b, " loop_passes=%d loop_max_passes=%d loop_core=%d-%d", p_->run_T, p_->loop_T, p_->core0, p_->core1 - 1);
+        out = b;
+    }
+    if (p_->af) out += " lora=1";
+    return out;
 }
 bool Engine::forward(const float* emb, const int* ple_ids, int n, int pos0, float* logits, bool all, std::string& err) { return p_->fwd(emb, ple_ids, n, pos0, logits, all, err); }
 
@@ -556,6 +597,16 @@ std::unique_ptr<Engine> Engine::create(const std::string& path, const Options& o
     if (!read_config(*p.f, p.c, err)) return nullptr;
     p.c.n_phys = p.c.n_layers;
     if (!o.loop_file.empty() && !p.build_virtual(err)) return nullptr;
+    if (!o.lora_file.empty()) {
+        p.af = GgufFile::open(o.lora_file, err);
+        if (!p.af) { err = "--lora " + o.lora_file + ": " + err; return nullptr; }
+        if (p.af->str("general.type") != "adapter" || p.af->str("adapter.type", "lora") != "lora") { err = "--lora " + o.lora_file + " is not a LoRA adapter GGUF"; return nullptr; }
+        if (p.af->str("general.architecture") != p.f->str("general.architecture")) {
+            err = "--lora " + o.lora_file + " is made for '" + p.af->str("general.architecture") + "', this model is '" + p.f->str("general.architecture") + "'";
+            return nullptr;
+        }
+        for (const auto& ti : p.af->tensors()) p.lora_left.insert(ti.name);
+    }
     p.tok = p.f->tensor("token_embd.weight");
     if (p.c.ple_dim) {
         p.ple_tab = p.f->tensor("per_layer_token_embd.weight");
@@ -571,6 +622,10 @@ std::unique_ptr<Engine> Engine::create(const std::string& path, const Options& o
         char b[160];
         snprintf(b, sizeof b, "%sgpu%d:layers_%d-%d", p.info.empty() ? "" : ",", gp.dev, gp.l0, gp.l1 - 1);
         p.info += b;
+    }
+    if (!p.lora_left.empty()) {
+        err = "--lora: " + std::to_string(p.lora_left.size()) + " tensor(s) of the adapter fit nothing in this model (first: " + *p.lora_left.begin() + "); the engine applies attention and feed-forward adapters only";
+        return nullptr;
     }
     return e;
 }

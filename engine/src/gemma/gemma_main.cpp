@@ -47,6 +47,8 @@ int main(int argc, char** argv) {
         else if (a == "--vram-reserve-mib") o.reserve_mib = static_cast<size_t>(std::atol(next().c_str()));
         else if (a == "--loop-adapter" || a == "--loop-file") o.loop_file = next();
         else if (a == "--loop-passes" || a == "--loop") o.loop_passes = std::atoi(next().c_str());
+        else if (a == "--lora") o.lora_file = next();
+        else if (a == "--lora-scale") o.lora_scale = static_cast<float>(std::atof(next().c_str()));
         else if (a == "--serve") serve = true;
         else if (a == "--info") info = true;
         else if (a == "--bench") bench = true;

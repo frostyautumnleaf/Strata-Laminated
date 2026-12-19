@@ -132,6 +132,11 @@ class KindTest(unittest.TestCase):
     def test_engine_args_drop_missing_files(self):
         cfg = {"arch": "gemma4", "args": ["--model", "/m/g.gguf", "--mmproj", "/nonexistent/mm.gguf", "--ctx", "8192"]}
         self.assertEqual(K.engine_args(cfg, announce=False), ["--model", "/m/g.gguf", "--ctx", "8192"])
+        cfg = {"arch": "gemma4", "args": ["--model", "/m/g.gguf", "--lora", "/nonexistent/adapter.gguf", "--lora-scale", "0.5", "--loop-adapter", "/nonexistent/l.gguf"]}
+        self.assertEqual(K.engine_args(cfg, announce=False), ["--model", "/m/g.gguf", "--lora-scale", "0.5"])
+        here = os.path.abspath(__file__)
+        cfg = {"arch": "gemma4", "args": ["--model", "/m/g.gguf", "--lora", here]}
+        self.assertEqual(K.engine_args(cfg, announce=False), ["--model", "/m/g.gguf", "--lora", here])
 
     def test_stat(self):
         self.assertEqual(K.parse_stat("STAT decode_tps=95.2 prefill_tps=878 loop_passes=2"), {"decode_tps": 95.2, "prefill_tps": 878.0, "loop_passes": 2.0})

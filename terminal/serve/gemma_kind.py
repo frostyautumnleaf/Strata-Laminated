@@ -9,6 +9,7 @@ server that is true of Ling's protocol (`ling32_engine`: no logprobs, no penalti
     INFO engine=strata-gemma-serve-0 arch=gemma4|muse-glimmer backend=cuda model=F layers=N vocab=N chunk=N session_reuse=1 images=0|1 placement=gpu0:layers_0-41 [loop_passes=N loop_adapter=F]
     READY <max_ctx> stop
     GEN <max_new> [temperature= top_p= top_k= seed= image=<path>... loop_passes=N] id,id,...
+    (the INFO line also says `lora=1` when the engine was started with `--lora ADAPTER.gguf`)
 
 Pictures (Gemma 4 only, `--mmproj FILE`): the prompt holds the template's `<|image|>` (258880) once per picture; the engine reads the file, resizes it to a multiple of 48 pixels,
 encodes it and expands the placeholder to `<|image>` + N x `<|image|>` + `<image|>`.
@@ -97,7 +98,7 @@ def literal_tags(tokenizer) -> list[str]:
 
 
 def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> list[str]:
-    """The arguments of a start: the config's own, over them what the person set by hand.  `--mmproj` stays only when its file is there; `--loop-adapter` likewise."""
+    """The arguments of a start: the config's own, over them what the person set by hand.  `--mmproj` stays only when its file is there; `--loop-adapter` and `--lora` likewise."""
     from strata_control import user_args
     args = list(cfg["args"])
     mine = user_args.capture(cfg)
@@ -106,7 +107,7 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     out, i = [], 0
     while i < len(args):
         a = str(args[i])
-        if a in ("--mmproj", "--loop-adapter") and i + 1 < len(args) and not Path(str(args[i + 1])).is_file():
+        if a in ("--mmproj", "--loop-adapter", "--lora") and i + 1 < len(args) and not Path(str(args[i + 1])).is_file():
             if announce:
                 print(f"[strata] Gemma: {a} {args[i + 1]} is not there, so this engine starts without it", flush=True)
             i += 2

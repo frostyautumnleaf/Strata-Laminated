@@ -36,6 +36,8 @@ struct Options {
     size_t reserve_mib = 1024;   // VRAM kept free per GPU
     std::string loop_file;       // looped model: the adapter + gates GGUF made by tools/gemma_loop_pack.py (empty: the plain model)
     int loop_passes = 0;         // passes to run by default (0: the file's)
+    std::string lora_file;       // an ordinary LoRA adapter GGUF (llama.cpp's format, e.g. an Autumn Conditioning adapter.gguf), applied on every pass of every layer
+    float lora_scale = 1.f;      // multiplies the adapter's own alpha/rank
 };
 
 class Engine {
