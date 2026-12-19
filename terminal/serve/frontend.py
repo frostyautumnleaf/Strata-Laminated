@@ -82,6 +82,7 @@ class ChatTemplate:
         self._is_inkling2 = "<|content_invoke_tool_json|>" in self.source or "tool_declare<|content_xml|>" in self.source
         from serve import toolformat as _toolformat
         self._is_ling32 = _toolformat.tool_format(self.source) == "ling32"        # Ling-3.2-Air (serve/ling32_dialect.py)
+        self._is_gemma4 = _toolformat.tool_format(self.source) == "gemma4"        # Gemma 4 (serve/gemma_dialect.py): its template reads tools in the OpenAI wrapper, {"type": "function", "function": {...}}
         from serve import qwen4_dialect as _qwen4_dialect
         self._is_qwen4 = _qwen4_dialect.is_qwen4_template(self.source)           # Qwen4-35B-A3B (serve/qwen4_dialect.py): `Reasoning effort is set to X.`, levels off / low / high / xhigh
         self.template = env.from_string(self.source)
@@ -126,6 +127,11 @@ class ChatTemplate:
         elif self._is_ling32:                                    # the template thinks when `enable_thinking` is missing: it is always passed
             from serve import ling32_dialect
             kwargs = ling32_dialect.template_kwargs(kwargs)
+        elif self._is_gemma4:
+            from serve import gemma_dialect
+            kwargs = gemma_dialect.template_kwargs(kwargs)
+            if tools:
+                tools = [t if isinstance(t.get("function"), dict) else {"type": "function", "function": t} for t in tools]
         return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                     **kwargs)
 
@@ -217,6 +223,19 @@ class ChatTemplate:
                     "supports_system_role": "strata_caps_system" in render([{"role": "system", "content": "strata_caps_system"}, user]),
                     "supports_parallel_tool_calls": inkling_calls(2),
                     "supports_preserve_reasoning": False}
+        if self._is_gemma4:                      # Gemma 4 (serve/gemma_dialect.py): `<|tool_call>call:NAME{arg:<|"|>V<|"|>}<tool_call|>`
+            def gemma_calls(count):
+                calls = [{"name": f"strata_caps_call_{i}", "arguments": {"arg": f"strata_caps_arg_{i}"}} for i in range(count)]
+                messages = [user, {"role": "assistant", "content": "", "tool_calls": [{"id": f"c{i}", "function": call} for i, call in enumerate(calls)]}]
+                messages += [{"role": "tool", "tool_call_id": f"c{i}", "content": f"strata_caps_result_{i}"} for i in range(count)] + [user]
+                prompt = render(messages, tools)
+                return all(f'<|tool_call>call:strata_caps_call_{i}{{arg:<|"|>strata_caps_arg_{i}<|"|>}}<tool_call|>' in prompt
+                           and f"strata_caps_result_{i}" in prompt for i in range(count))
+            return {"supports_tools": all(s in tool_prompt for s in ("strata_caps_call_0", "strata_caps_description", "declaration:")),
+                    "supports_tool_calls": gemma_calls(1),
+                    "supports_system_role": "strata_caps_system" in render([{"role": "system", "content": "strata_caps_system"}, user]),
+                    "supports_parallel_tool_calls": gemma_calls(2),
+                    "supports_preserve_reasoning": "strata_caps_reasoning" in render(history, tools)}
         if self._is_ling32:                      # Ling-3.2-Air (serve/ling32_dialect.py): `<tool_call>NAME\n<arg_key>K</arg_key>\n<arg_value>V</arg_value>\n</tool_call>`
             def ling_calls(count):
                 calls = [{"name": f"strata_caps_call_{i}", "arguments": {"arg": f"strata_caps_arg_{i}"}} for i in range(count)]
@@ -3349,6 +3368,51 @@ class Ling32OutputParser(OutputParser):
         return out + super().finish(reason)
 
 
+class GemmaOutputParser(OutputParser):
+    """The parser for Gemma 4 (and Muse-Glimmer's Gemma-style template): the model opens its reasoning itself (`<|channel>thought` ... `<channel|>`) and writes a call as
+    `<|tool_call>call:NAME{...}<tool_call|>`; serve/gemma_dialect.py splits the reasoning off as events and rewrites each call into the Qwen XML form OutputParser reads.  Like
+    Inkling's parser it starts in the answer state: the channel decides."""
+
+    def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
+                 recover: bool = False, declared_only: bool = False, deferred: bool = False):
+        super().__init__(thinking=True, tools=tools, stream_tools=stream_tools, recover=recover,
+                         declared_only=declared_only, deferred=deferred)
+        from serve import gemma_dialect
+        self._dialect = gemma_dialect.GemmaDialect()
+        self._gemma_open = False          # the base parser starts in its reasoning state (so calls after the thinking are read the way every family's are); the first answer text closes it
+
+    @property
+    def reasoning_now(self) -> bool:
+        return self._dialect.reasoning
+
+    @property
+    def clean(self) -> bool:
+        return super().clean and not self._dialect.buf
+
+    def _route(self, chunks: list[tuple[str, str]]) -> list[Event]:
+        out: list[Event] = []
+        fed = False
+        for kind, chunk in chunks:
+            if kind == "reasoning":
+                out.append(Event("reasoning", chunk))
+            elif chunk:
+                if not self._gemma_open:
+                    self._gemma_open = True
+                    out.extend(OutputParser.feed(self, THINK_END))
+                out.extend(OutputParser.feed(self, chunk))
+                fed = True
+        if not fed and self._gemma_open:                # the base parser's finish() feeds "" to settle a held call: it must reach it
+            out.extend(OutputParser.feed(self, ""))
+        return out
+
+    def feed(self, delta: str) -> list[Event]:
+        return self._route(self._dialect.feed_channels(delta))
+
+    def finish(self, reason: str | None = None) -> list[Event]:
+        out = self._route(self._dialect.feed_channels("", final=True, reason=reason))
+        return out + super().finish(reason)
+
+
 class InklingOutputParser(JsonOutputParser):
     """The parser for Inkling-2-Mini: translates `<|content_thinking|>`, `<|content_text|>`, `<|content_invoke_tool_json|>`,
     `<|content_invoke_tool_text|>`, and `<|content_xml|>` channels via serve/inkling_dialect.py.
@@ -3405,6 +3469,8 @@ def parser_for_template(source: str | None):
     kind = toolformat.tool_format(source or "")
     if kind == "hy4":
         return Hy4OutputParser
+    if kind == "gemma4":
+        return GemmaOutputParser
     if kind == "ling32":
         return Ling32OutputParser
     if kind == "inkling2":

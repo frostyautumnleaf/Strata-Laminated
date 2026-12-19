@@ -371,6 +371,7 @@ from serve import inkling_kind  # noqa: E402
 from serve import inkling_dialect  # noqa: E402
 from serve import ling32_kind  # noqa: E402
 from serve import ling32_dialect  # noqa: E402
+from serve import gemma_kind, gemma_dialect  # noqa: E402
 from serve import qwen4_kind  # noqa: E402
 from serve import hip_graph_env  # noqa: E402
 from serve import kqp_default  # noqa: E402
@@ -917,7 +918,8 @@ class StrataEngine:
         self.hy4_engine = hy4_kind.is_hy4_exe(exe)     # the Hy4-Flash engine (serve/hy4_kind.py): one request at a time, no logprobs, no logit bias
         self.inkling_engine = inkling or inkling_kind.is_inkling_exe(exe)   # #6984: the config's arch (the model) says it too, not the exe name alone
         self._shape_inkling = inkling   # restart() and the retries below build again from this instance
-        self.ling32_engine = ling32_kind.is_ling32_exe(exe)      # Ling-3.2-Air (serve/ling32_kind.py): one request at a time, a memory tier, no logprobs, no logit bias, no penalties
+        self.gemma_engine = gemma_kind.is_gemma_exe(exe)        # Gemma 4 / Muse-Glimmer (serve/gemma_kind.py): Ling's line protocol, its own tokenizer and spelling
+        self.ling32_engine = ling32_kind.is_ling32_exe(exe) or self.gemma_engine      # Ling-3.2-Air (serve/ling32_kind.py): one request at a time, a memory tier, no logprobs, no logit bias, no penalties
         self.stat = {}                   # the last request's STAT line (Ling: lookahead hit rate, bytes per token, tok/s), see ling32_kind.parse_stat
         self.session_save_reclaim = '--session-save-reclaim' in args
         paths = {k: v for k, v in zip(args, args[1:]) if k in ("--native", "--pack") or (self.ling32_engine and k == "--model")}
@@ -3023,7 +3025,7 @@ class StrataEngine:
                     except (IndexError, ValueError):
                         pass
                 elif line.startswith("STAT "):             # Ling-3.2-Air: the lookahead hit rate, bytes per token, tok/s of the request (ling32_kind.parse_stat)
-                    self.stat = ling32_kind.parse_stat(line)
+                    self.stat = (gemma_kind if getattr(self, 'gemma_engine', False) else ling32_kind).parse_stat(line)
                 elif line.startswith("DONE"):
                     self._parse_done(line)
                     done = True
@@ -3069,7 +3071,7 @@ class StrataEngine:
                     if line is None or line.startswith("ERR"):
                         break
                     if line.startswith("STAT "):
-                        self.stat = ling32_kind.parse_stat(line)
+                        self.stat = (gemma_kind if getattr(self, 'gemma_engine', False) else ling32_kind).parse_stat(line)
                     if line.startswith("DONE"):
                         self._parse_done(line)
                         break
@@ -3992,6 +3994,8 @@ def apply_ready_timeout(cfg: dict) -> None:
     global ENGINE_READY_S
     v = cfg.get("engine_ready_s")
     if v is None:
+        if gemma_kind.is_gemma(cfg) and ENGINE_READY_S is not None and "STRATA_ENGINE_READY_S" not in os.environ:
+            ENGINE_READY_S = max(ENGINE_READY_S, gemma_kind.READY_WINDOW_S)
         if ling32_kind.is_ling32(cfg) and ENGINE_READY_S is not None and "STRATA_ENGINE_READY_S" not in os.environ:
             ENGINE_READY_S = max(ENGINE_READY_S, ling32_kind.READY_WINDOW_S)     # a tiered Ling start fills its expert store before READY (1-2 minutes in Mode A, longer in B and C)
         return
@@ -4039,7 +4043,7 @@ def mtp_retry_args(cfg: dict, exe: str | None, extra: list[str] | None = None) -
     """The arguments to start again with when an Auto start that picked DFlash2 ends before the engine is ready: the same start with the MTP (or no drafter, when
     the MTP layer is not on this computer). None when there is nothing to retry: the person named DFlash2 themselves (that start fails with its reason, as it
     should), the choice was not DFlash2, or the MTP arguments are the same. Builds the arguments without any line or note (engine_args announce=False)."""
-    if hy4_kind.is_hy4(cfg) or inkling_kind.is_inkling(cfg) or ling32_kind.is_ling32(cfg):
+    if hy4_kind.is_hy4(cfg) or inkling_kind.is_inkling(cfg) or ling32_kind.is_ling32(cfg) or gemma_kind.is_gemma(cfg):
         return None
     if drafting.normalize(cfg.get("drafting")) != "auto" or "args" not in cfg or drafting.q4_lite_draft_mode(cfg) == "dflash2":
         return None
@@ -4057,7 +4061,7 @@ def nodraft_retry_args(cfg: dict, exe: str | None, extra: list[str] | None = Non
     """The arguments to start again with when an Auto start ends before the engine is ready because a card ran out of memory: the same start with no drafter
     (the draft layer and DFlash2's buffers are the biggest optional part on a card that is short), never the MTP in place of DFlash2.  None when the drafting
     was not Auto (the person named a drafter: that start fails with the engine's reason), when the first start has no drafter anyway, or when nothing differs."""
-    if hy4_kind.is_hy4(cfg) or inkling_kind.is_inkling(cfg) or ling32_kind.is_ling32(cfg):
+    if hy4_kind.is_hy4(cfg) or inkling_kind.is_inkling(cfg) or ling32_kind.is_ling32(cfg) or gemma_kind.is_gemma(cfg):
         return None
     if drafting.normalize(cfg.get("drafting")) != "auto" or "args" not in cfg or drafting.q4_lite_draft_mode(cfg) == "dflash2":
         return None
@@ -4085,6 +4089,8 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         return hy4_kind.engine_args(cfg, exe, announce=announce)
     if inkling_kind.is_inkling(cfg):             # the Inkling-2-Mini engine takes its own flags (serve/inkling_kind.py)
         return inkling_kind.engine_args(cfg, exe, announce=announce)
+    if gemma_kind.is_gemma(cfg):                 # the Gemma 4 / Muse-Glimmer engine takes its own flags (serve/gemma_kind.py)
+        return gemma_kind.engine_args(cfg, exe, announce=announce)
     if ling32_kind.is_ling32(cfg):               # the Ling-3.2-Air engine takes its own flags (serve/ling32_kind.py)
         return ling32_kind.engine_args(cfg, exe, announce=announce)
     args = list(cfg["args"])
@@ -4446,7 +4452,7 @@ def pre26_metal_defaults(env: dict, cfg: dict, *, platform_name: str | None = No
     supports_metal4(), Hy4 compiles with a fallback) and are left alone.  Says why, once per process and macOS version.  Returns the names added."""
     if (platform_name or sys.platform) != "darwin" or cfg.get("backend") != "metal":
         return []
-    if hy4_kind.is_hy4(cfg) or inkling_kind.is_inkling(cfg) or ling32_kind.is_ling32(cfg):
+    if hy4_kind.is_hy4(cfg) or inkling_kind.is_inkling(cfg) or ling32_kind.is_ling32(cfg) or gemma_kind.is_gemma(cfg):
         return []
     from strata_control import mac_fit
     ver = mac_fit.macos_version() if version is None else version
@@ -4689,6 +4695,7 @@ def refuse_for_split(engine, req: dict) -> None:
     hy4_kind.refuse(engine, req)
     inkling_kind.refuse(engine, req)
     ling32_kind.refuse(engine, req)
+    gemma_kind.refuse(engine, req)
     if not getattr(engine, "split_engine", False):
         return
     if top_logprobs(req) is not None:
@@ -4834,7 +4841,11 @@ class Service:
         self.hy4 = getattr(engine, "hy4_engine", False) is True      # the Hy4-Flash engine: its end tokens, its tagged texts that stay text in a message
         self.inkling = getattr(engine, "inkling_engine", False) is True   # the Inkling-2-Mini engine: its end tokens & channel tags
         self.ling32 = getattr(engine, "ling32_engine", False) is True    # the Ling-3.2-Air engine: its end tokens, its tagged texts that stay text in a message
-        if self.ling32:
+        self.gemma = getattr(engine, "gemma_engine", False) is True       # the Gemma 4 / Muse-Glimmer engine: Ling's protocol, its own end tokens and tags
+        if self.gemma:
+            self.stop_ids |= gemma_kind.end_ids(tokenizer)
+            self.literals = literal_tags(list(getattr(tokenizer, "control_tokens", ())) + gemma_kind.literal_tags(tokenizer))
+        elif self.ling32:
             self.stop_ids |= ling32_kind.end_ids(tokenizer)
             self.literals = literal_tags(list(getattr(tokenizer, "control_tokens", ())) + ling32_kind.literal_tags(tokenizer))
         if self.hy4:
@@ -4883,10 +4894,12 @@ class Service:
             eos = (getattr(self.tok, "special_ids", None) or {}).get("eos", None)
             if eos is not None:
                 self.stop_ids = {int(eos)}
+        if family == "gemma4":                                # <turn|> 106 and <eos> 1 end a turn (serve/gemma_kind.py)
+            self.stop_ids = set(self.stop_ids) | gemma_kind.end_ids(self.tok)
         if family == "qwen4":                                 # <|im_end|> 248046 and <|endoftext|> 248044 end a turn (serve/qwen4_dialect.py)
             self.stop_ids = set(self.stop_ids) | set(qwen4_dialect.EOS_IDS)
         import serve.frontend as _frontend
-        _frontend.use_family(family)
+        _frontend.use_family("ling32" if family == "gemma4" else family)
 
     _force_text = None
 
@@ -5145,7 +5158,7 @@ class Service:
         if not self.strict_model:
             if any(n.startswith(asked_l + "-") for n in loaded_l):
                 return None
-            if (self.hy4 and asked_l == "hy4-flash") or (self.inkling and asked_l == "inkling-2-mini") or (getattr(self, "ling32", False) and asked_l == "ling-3.2-air"):
+            if (self.hy4 and asked_l == "hy4-flash") or (self.inkling and asked_l == "inkling-2-mini") or (getattr(self, "ling32", False) and asked_l == "ling-3.2-air") or (getattr(self, "gemma", False) and asked_l.startswith(("gemma-4", "muse-glimmer"))):
                 return None
         is_strata_id = self.is_strata_model_id(asked_l)
         if not self.strict_model and not is_strata_id:
@@ -5938,7 +5951,7 @@ class Service:
                   "gen": getattr(self.engine, "gen", None),
                   **dict(getattr(self.engine, "info", {}) or {})}
         if getattr(self.engine, "ling32_engine", False) is True:     # Ling-3.2-Air: the memory tier, experts per tier, the lookahead hit rate, tok/s (serve/ling32_kind.py)
-            engine["ling32"] = ling32_kind.stats_view(getattr(self.engine, "info", None), getattr(self.engine, "last", None), getattr(self.engine, "stat", None), self.totals, args=(getattr(self.engine, "spawn", None) or (None, []))[1])
+            engine["gemma" if getattr(self.engine, "gemma_engine", False) else "ling32"] = (gemma_kind if getattr(self.engine, "gemma_engine", False) else ling32_kind).stats_view(getattr(self.engine, "info", None), getattr(self.engine, "last", None), getattr(self.engine, "stat", None), self.totals, args=(getattr(self.engine, "spawn", None) or (None, []))[1])
         if getattr(self.vision, "cpu_note", None):         # the card had no room for the picture reader: the Terminal says so in its summary
             engine["vision_note"] = self.vision.cpu_note
         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "history": {}, "static": {}}
@@ -6036,7 +6049,7 @@ class Service:
                          "in_flight": running + int(s.get("queued") or 0),
                          "last_request_at": int(last_at) if last_at else None},
             "last_timings": last_t,
-            **({"ling32": ling32_kind.stats_view(getattr(self.engine, "info", None), getattr(self.engine, "last", None), getattr(self.engine, "stat", None), self.totals, args=(getattr(self.engine, "spawn", None) or (None, []))[1])}
+            **({("gemma" if getattr(self.engine, "gemma_engine", False) else "ling32"): (gemma_kind if getattr(self.engine, "gemma_engine", False) else ling32_kind).stats_view(getattr(self.engine, "info", None), getattr(self.engine, "last", None), getattr(self.engine, "stat", None), self.totals, args=(getattr(self.engine, "spawn", None) or (None, []))[1])}
                if getattr(self.engine, "ling32_engine", False) is True else {}),
             "vram": dict((getattr(self.engine, "info", {}) or {}).get("vram") or {},
                          elastic=bool((getattr(self.engine, "info", {}) or {}).get("vram_elastic"))),
@@ -6055,6 +6068,8 @@ class Service:
         empty thinking block).  The engine (--tail-role-token) checkpoints in front of that turn."""
         if self.hy4:                                   # Hy4's template reads reasoning_effort no_think | high | max (serve/hy4_dialect.py)
             return self.template.render(messages, tools=tools, **hy4_dialect.template_kwargs(kwargs))
+        if getattr(self, "gemma", False):             # Gemma's template thinks only when `enable_thinking` is true: always passed (serve/gemma_dialect.py)
+            return self.template.render(messages, tools=tools, **gemma_dialect.template_kwargs(kwargs))
         if getattr(self, "ling32", False):            # Ling's template thinks when `enable_thinking` is missing: it is always passed (serve/ling32_dialect.py)
             return self.template.render(messages, tools=tools, **ling32_dialect.template_kwargs(kwargs))
         if getattr(self, "family", None) == "qwen4":   # Qwen4-35B-A3B: its own levels (serve/qwen4_dialect.py); the history is at the request's level, no effort-end rewrite
@@ -6283,7 +6298,9 @@ class Service:
                         part.update(type="text", text=f"[image omitted: {why}]")
                     else:
                         part["source"] = str(image)
-        if getattr(self, "ling32", False):   # the thinking switch is always explicit (the template's own default is ON): the request's, else the config's `thinking`
+        if getattr(self, "gemma", False):
+            kwargs = {**kwargs, "enable_thinking": gemma_dialect.wants_thinking(kwargs)}
+        elif getattr(self, "ling32", False):   # the thinking switch is always explicit (the template's own default is ON): the request's, else the config's `thinking`
             kwargs = {**kwargs, "enable_thinking": ling32_dialect.wants_thinking(kwargs)}
         self._read_videos(messages, req, cancel)
         fetched = self._note_unreadable_tool_images(messages, cancel, retained)
@@ -6298,7 +6315,7 @@ class Service:
         self.embeddings.inkling = self._drop_hy4_images(getattr(self.embeddings, "inkling", None))      # an earlier pass of this request left its files: gone first
         gguf_images = False
         if images and (self.hy4 or self.inkling or getattr(self, "ling32", False)):    # Hy4-Flash / Inkling-2-Mini / Ling-3.2-Air / Qwen4 (strata-q4-lite): in-process engine reads pictures directly (INFO images=1)
-            kind_mod = inkling_kind if self.inkling else ling32_kind if getattr(self, "ling32", False) else hy4_kind
+            kind_mod = inkling_kind if self.inkling else gemma_kind if getattr(self, "gemma", False) else ling32_kind if getattr(self, "ling32", False) else hy4_kind
             if (getattr(self.engine, "info", None) or {}).get("images") != 1:
                 raise ValueError(kind_mod.NO_IMAGES_REPLY)
             if self.offline and any(isinstance(src, str) and src.startswith(("http://", "https://")) for src in images):
@@ -6749,6 +6766,12 @@ class Service:
         parser = self.parser_cls(thinking=thinking, tools=with_history_tools(tools, sampling), stream_tools=True,
                                  recover=self.tool_call_recovery, declared_only=declared_only,
                                  deferred=deferred or self.undeclared_tool_calls == "call")   # #4622: opt-in, as for a deferred tool
+        if getattr(self, "gemma", False) and hasattr(parser, "_dialect"):
+            tail = getattr(self, "_gemma_think_tail", None)
+            if tail is None:
+                tail = self._gemma_think_tail = self.tok.encode(gemma_dialect.CH_OPEN + "thought\n", parse_special=True)
+            if tail and list(ids[-len(tail):]) == tail:           # a prompt that ends inside the thought channel (after a tool result): the reply continues the reasoning
+                parser._dialect.state = "think"
         inkling_special_ids = None
         if self.inkling and hasattr(parser, "feed_token"):
             types = getattr(self.tok, "token_types", None)
@@ -7332,7 +7355,7 @@ class Service:
                                 "drafts_offered": last.get("drafts_offered"),
                                 "drafts_accepted": last.get("drafts_accepted")})
                             if getattr(self.engine, "ling32_engine", False) is True:       # Ling-3.2-Air: the memory tier's numbers of this request (serve/ling32_kind.py stats_view)
-                                record["ling32"] = ling32_kind.stats_view(getattr(self.engine, "info", None), last, getattr(self.engine, "stat", None))["last_request"]
+                                record["gemma" if getattr(self.engine, "gemma_engine", False) else "ling32"] = (gemma_kind if getattr(self.engine, "gemma_engine", False) else ling32_kind).stats_view(getattr(self.engine, "info", None), last, getattr(self.engine, "stat", None))["last_request"]
                             self.history.append(record)
                             if not admission_rejected:                  # #3040: a refused admission did no work
                                 t = self.totals
@@ -10147,6 +10170,11 @@ def _autocorrect_shape_config(cfg: dict) -> None:
             cfg["arch"] = hy4_kind.ARCH
         if generic_exe:
             cfg["exe"] = hy4_kind.REFERENCE
+    elif gemma_kind.is_gemma_model_path(model_val) and (generic_exe or gemma_kind.is_gemma(cfg)):
+        if cfg.get("arch") not in gemma_kind.ARCHES:
+            cfg["arch"] = gemma_kind.arch_of_path(model_val)
+        if generic_exe:
+            cfg["exe"] = gemma_kind.REFERENCE
     elif ling32_kind.is_ling32_model_path(model_val):
         if cfg.get("arch") != ling32_kind.ARCH:
             cfg["arch"] = ling32_kind.ARCH
@@ -10159,6 +10187,34 @@ def _autocorrect_shape_config(cfg: dict) -> None:
             cfg["exe"] = inkling_kind.REFERENCE
 
 
+def _extract_gguf_tokenizer(cfg: dict, tpath: Path) -> bool:
+    """Write the tokenizer folder of a GGUF model (`vocab.json`, `merges.txt`, `token_type.json`, `tokenizer.json`, `chat_template.jinja`) beside the run config: the engine never opens
+    the weights for it.  Local only."""
+    args = cfg.get("args") if isinstance(cfg.get("args"), list) else []
+    model_raw = next((str(args[i + 1]) for i, tok in enumerate(args) if tok in ("--native", "--model") and i + 1 < len(args)), None)
+    if not model_raw or not Path(model_raw).is_file():
+        return False
+    tools_dir = str(Path(__file__).resolve().parents[1] / "tools")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    try:
+        import shutil
+        import strata_tokenizer as ST
+        import tempfile
+        with tempfile.TemporaryDirectory(prefix="strata-tok-") as tmp:
+            ST.extract(model_raw, tmp)
+            tpath.mkdir(parents=True, exist_ok=True)
+            for f in (Path(tmp) / "tokenizer").iterdir():
+                shutil.copy2(f, tpath / f.name)
+    except Exception as e:                              # noqa: BLE001
+        print(f"[strata] could not read the tokenizer from {Path(model_raw).name}: {e}", flush=True)
+        return False
+    if (tpath / "vocab.json").exists():
+        print(f"[strata] generated the tokenizer from {Path(model_raw).name} -> {tpath}", flush=True)
+        return True
+    return False
+
+
 def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
     """Auto-generate missing `vocab.json` on the fly locally for Hy4-Flash or Inkling-2-Mini (`.strata`/`.gguf`) models
     before failing with 'the model's tokenizer is missing'. Local-only (zero network calls on the start path)."""
@@ -10169,6 +10225,8 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
     is_hy4 = hy4_kind.is_hy4(cfg)
     is_ink = inkling_kind.is_inkling(cfg)
     is_ling = ling32_kind.is_ling32(cfg)                # Ling-3.2-Air (tools/ling32_tokenizer.py)
+    if gemma_kind.is_gemma(cfg) and not is_hy4 and not is_ink:      # Gemma 4 / Muse-Glimmer: the tokenizer is in the GGUF (tools/strata_tokenizer.py extract)
+        return _extract_gguf_tokenizer(cfg, tpath)
     args = cfg.get("args") if isinstance(cfg.get("args"), list) else []
     model_raw = next((str(args[i + 1]) for i, tok in enumerate(args) if tok in ("--native", "--model") and i + 1 < len(args)), None)
     if not is_hy4 and not is_ink and not is_ling:
@@ -10417,7 +10475,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if _ds:                                             # DeepSeek: this Strata no longer runs it; stop before the engine starts (retired.py)
         print(retired.server_line(_ds), flush=True)
         return 2
-    if a.config and a.engine == "strata" and not hy4_kind.is_hy4(cfg) and not inkling_kind.is_inkling(cfg) and not ling32_kind.is_ling32(cfg):     # (custom shape engines have no Flash-Next tuning knobs)
+    if a.config and a.engine == "strata" and not hy4_kind.is_hy4(cfg) and not inkling_kind.is_inkling(cfg) and not ling32_kind.is_ling32(cfg) and not gemma_kind.is_gemma(cfg):     # (custom shape engines have no Flash-Next tuning knobs)
         cfg = apply_saved_tuning(cfg)
     attestation_key = os.environ.pop("STRATA_OWNER_ATTEST_KEY", None)
     launch_attestation = None
@@ -10511,6 +10569,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             tcfg = json.loads((tpath / "tokenizer.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
             pass
+        if tcfg.get("merges_escaped"):                  # Gemma's merges hold newline symbols (tools/strata_tokenizer.escape_merge)
+            merges = ST.unescape_merges(merges)
         try:
             tok = ST.Tokenizer(tokens, merges, types, tcfg.get("pre") or "qwen35", tcfg.get("special_ids") or None, normalizer=tcfg.get("normalizer"))
         except ST.UnknownPreTokenizer as e:             # a model with its own splitting rule: stop here, never split with another's
@@ -10667,12 +10727,16 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.queue_timeout_s = float(queue_timeout) if queue_timeout is not None else None
     if a.engine == "strata":                            # the model card's sampling when nothing else is said (see MODEL_CARD_SAMPLING)
         svc.model_arch = cfg.get("arch") or "qwen4exp"
-        svc.set_family("hy4" if svc.hy4 else "inkling2" if svc.inkling else "ling32" if svc.ling32 else "hy4-flash" if svc.model_arch == "hy4-flash"
+        svc.set_family("hy4" if svc.hy4 else "inkling2" if svc.inkling else "gemma4" if svc.gemma else "ling32" if svc.ling32 else "hy4-flash" if svc.model_arch == "hy4-flash"
                        else "qwen4" if (qwen4_kind.is_qwen4(cfg) or getattr(svc.template, "_is_qwen4", False)) else None)
         if svc.hy4:
             svc._force_text = hy4_dialect.force_text
         elif svc.inkling:
             svc._force_text = inkling_dialect.force_text
+        elif svc.gemma:
+            svc._force_text = gemma_dialect.force_text
+            gemma_dialect.set_default(gemma_kind.thinking_default(cfg))      # `--thinking on|off` (cfg "thinking"); a request's own setting wins
+            print(f"[strata] Gemma: thinking is {gemma_kind.thinking_default(cfg)} for requests that name none", flush=True)
         elif svc.ling32:
             svc._force_text = ling32_dialect.force_text
             ling32_dialect.set_default(ling32_kind.thinking_default(cfg))      # `--thinking on|off` of the launcher (cfg "thinking"); a request's own setting wins

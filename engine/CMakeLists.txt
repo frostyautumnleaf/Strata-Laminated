@@ -1099,6 +1099,13 @@ if(STRATA_BUILD_LING32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ling32/CMakeL
   add_subdirectory(src/ling32 ling32)
 endif()
 
+# ---- strata-gemma: Google Gemma 4 (E2B/E4B) and Muse-Glimmer GGUF engine (src/gemma: CUDA, whole model on the cards, layers split over several) ----
+# OFF by default.  A standalone project: `cmake -S engine/src/gemma -B build-gemma -DGEMMA_CUDA_ARCH=86`, or turn this on to build it inside the engine tree.  No existing target depends on it.
+option(STRATA_BUILD_GEMMA "Build strata-gemma: Gemma 4 / Muse-Glimmer GGUF engine (CUDA)" OFF)
+if(STRATA_BUILD_GEMMA AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/gemma/CMakeLists.txt")
+  add_subdirectory(src/gemma gemma)
+endif()
+
 # ---- strata-hy4: Tencent Hy4-Flash 220B-A12B .strata engine (src/hy4flash/run, CUDA sm_70+ or HIP) ----
 # OFF by default so existing CI presets stay unchanged; unified CMake build alongside strata / strata-q36 / strata-split / strata-inkling.
 option(STRATA_BUILD_HY4 "Build strata-hy4: Tencent Hy4-Flash .strata engine (CUDA or HIP)" OFF)

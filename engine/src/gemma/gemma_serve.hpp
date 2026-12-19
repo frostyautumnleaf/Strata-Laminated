@@ -1,0 +1,26 @@
+// src/gemma/gemma_serve.hpp - `strata-gemma --serve`: Strata's engine line protocol (the one of strata-ling32 and Hy4) over the Gemma 4 / Muse-Glimmer engine.
+//
+//   stdout, at start:     INFO engine=strata-gemma-serve-0 arch=gemma4|muse-glimmer backend=cuda model=F layers=N vocab=V chunk=N session_reuse=1 images=0|1 ...    then   READY <max_ctx> stop
+//   stdin, per request:   GEN <max_new> [temperature=F top_p=F top_k=N seed=N] [image=<path> ...] id,id,...
+//   stdout, per request:  [RESUME n]  [IMG i n]  PP <done> <total> <ms> <tok/s>  T <id> ...  STAT ...  DONE <made> <prompt_tokens> <prompt_ms> <decode_ms> <stop|length|cancel|nonfinite> 0 0 <reused> 0 0
+//   stdin, any time:      STOP  (end the running request at the next token / chunk boundary)      QUIT (or EOF)
+//   errors:               ERR <text>
+// Only protocol lines go to stdout; everything else goes to stderr.  The tokenizer and the chat template stay in Python (ids in, ids out).
+#pragma once
+#include "gemma_engine.hpp"
+
+#include <string>
+#include <vector>
+
+namespace strata::gemma {
+
+struct ServeOpts {
+    std::vector<int> eos;            // ids that end a reply (the dialect's end-of-turn ids)
+    std::string mmproj;              // the multimodal projector GGUF (pictures), empty: text only
+    int image_min_tokens = 0, image_max_tokens = 1120;
+    int image_token = 258880, image_begin = 255999, image_end = 258882;   // Gemma 4: <|image|>, <|image>, <image|>
+};
+
+int run_serve(Engine& e, const std::string& model, const ServeOpts& so);
+
+}  // namespace strata::gemma

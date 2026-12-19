@@ -1,0 +1,370 @@
+#include "gemma_vision.hpp"
+
+#include "gemma_gguf.hpp"
+#include "gemma_kernels.cuh"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <cuda_runtime.h>
+#include <map>
+
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_ONLY_JPEG
+#define STBI_ONLY_PNG
+#define STBI_ONLY_BMP
+#define STBI_ONLY_GIF
+#include "../../third_party/stb/stb_image.h"
+
+namespace strata::gemma {
+
+#define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { err = std::string("CUDA: ") + cudaGetErrorString(e_) + " at " #x; return false; } } while (0)
+
+namespace {
+
+__global__ void k_clamp(float* x, size_t n, float lo, float hi) {
+    for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += static_cast<size_t>(gridDim.x) * blockDim.x) x[i] = fminf(fmaxf(x[i], lo), hi);
+}
+// 2-D rope of the tower: dims [0, hd/2) turn with the column, [hd/2, hd) with the row; inside each half the pair is (i, i + hd/4)
+__global__ void k_vrope(float* x, int heads, int hd, const int* px, const int* py, const float* freqs) {
+    const int t = blockIdx.x, h = blockIdx.y;
+    float* v = x + (static_cast<size_t>(t) * heads + h) * hd;
+    const int half = hd / 2, quarter = hd / 4;
+    for (int i = threadIdx.x; i < quarter; i += blockDim.x) {
+        for (int hf = 0; hf < 2; ++hf) {
+            const float th = static_cast<float>(hf == 0 ? px[t] : py[t]) * freqs[i];
+            const float sn = sinf(th), cs = cosf(th);
+            float* b = v + hf * half;
+            const float a0 = b[i], a1 = b[i + quarter];
+            b[i] = a0 * cs - a1 * sn;
+            b[i + quarter] = a0 * sn + a1 * cs;
+        }
+    }
+}
+// k, v [N][heads][hd] f32 -> half caches [heads][N][hd]
+__global__ void k_tocache(const float* k, const float* v, int N, int heads, int hd, __half* kc, __half* vc) {
+    const size_t total = static_cast<size_t>(N) * heads * hd;
+    for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < total; i += static_cast<size_t>(gridDim.x) * blockDim.x) {
+        const int d = static_cast<int>(i % hd);
+        const int h = static_cast<int>((i / hd) % heads);
+        const int t = static_cast<int>(i / (static_cast<size_t>(hd) * heads));
+        const size_t o = (static_cast<size_t>(h) * N + t) * hd + d;
+        kc[o] = __float2half(k[i]);
+        vc[o] = __float2half(v[i]);
+    }
+}
+__global__ void k_pool(const float* x, float* o, int groups, int dim, float scale) {
+    const size_t total = static_cast<size_t>(groups) * dim;
+    for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < total; i += static_cast<size_t>(gridDim.x) * blockDim.x) {
+        const int g = static_cast<int>(i / dim), d = static_cast<int>(i % dim);
+        float s = 0.f;
+        for (int j = 0; j < 9; ++j) s += x[(static_cast<size_t>(g) * 9 + j) * dim + d];
+        o[i] = s * scale;
+    }
+}
+
+struct W { void* p = nullptr; int type = 0, N = 0, K = 0; };
+struct Clip { float imin = -3.4e38f, imax = 3.4e38f, omin = -3.4e38f, omax = 3.4e38f; };
+struct Block {
+    W q, k, v, o, gate, up, down;
+    Clip cq, ck, cv, co, cg, cu, cd;
+    float *ln1 = nullptr, *ln2 = nullptr, *qn = nullptr, *kn = nullptr, *apn = nullptr, *fpn = nullptr;
+};
+
+float cubic(float x) {   // Catmull-Rom
+    x = std::fabs(x);
+    if (x < 1.f) return 1.5f * x * x * x - 2.5f * x * x + 1.f;
+    if (x < 2.f) return -0.5f * x * x * x + 2.5f * x * x - 4.f * x + 2.f;
+    return 0.f;
+}
+// separable bicubic resize with the filter widened when shrinking
+void resize_rgb(const std::vector<uint8_t>& src, int sw, int sh, std::vector<uint8_t>& dst, int dw, int dh) {
+    auto axis = [](int in, int out, std::vector<std::vector<std::pair<int, float>>>& taps) {
+        taps.assign(static_cast<size_t>(out), {});
+        const float scale = static_cast<float>(in) / out, f = std::max(scale, 1.f);
+        for (int o = 0; o < out; ++o) {
+            const float center = (o + 0.5f) * scale;
+            const int lo = std::max(0, static_cast<int>(std::floor(center - 2.f * f + 0.5f))), hi = std::min(in, static_cast<int>(std::floor(center + 2.f * f + 0.5f)));
+            float sum = 0.f;
+            for (int i = lo; i < hi; ++i) { const float w = cubic((i + 0.5f - center) / f); if (w != 0.f) { taps[o].push_back({i, w}); sum += w; } }
+            if (sum == 0.f) taps[o] = {{std::min(in - 1, static_cast<int>(center)), 1.f}}; else for (auto& t : taps[o]) t.second /= sum;
+        }
+    };
+    std::vector<std::vector<std::pair<int, float>>> tx, ty;
+    axis(sw, dw, tx);
+    axis(sh, dh, ty);
+    std::vector<float> mid(static_cast<size_t>(dw) * sh * 3);
+    for (int y = 0; y < sh; ++y)
+        for (int x = 0; x < dw; ++x)
+            for (int c = 0; c < 3; ++c) {
+                float s = 0.f;
+                for (const auto& t : tx[x]) s += t.second * src[(static_cast<size_t>(y) * sw + t.first) * 3 + c];
+                mid[(static_cast<size_t>(y) * dw + x) * 3 + c] = s;
+            }
+    dst.assign(static_cast<size_t>(dw) * dh * 3, 0);
+    for (int y = 0; y < dh; ++y)
+        for (int x = 0; x < dw; ++x)
+            for (int c = 0; c < 3; ++c) {
+                float s = 0.f;
+                for (const auto& t : ty[y]) s += t.second * mid[(static_cast<size_t>(t.first) * dw + x) * 3 + c];
+                dst[(static_cast<size_t>(y) * dw + x) * 3 + c] = static_cast<uint8_t>(std::min(255.f, std::max(0.f, std::nearbyint(s))));
+            }
+}
+
+}  // namespace
+
+struct VisionEncoder::Impl {
+    std::unique_ptr<GgufFile> f;
+    int device = 0, depth = 16, embd = 768, heads = 12, hd = 64, patch = 16, merge = 3, out_dim = 2560, ffn = 3072;
+    int min_tokens = 70, max_tokens = 1120;
+    float eps = 1e-6f;
+    std::vector<void*> allocs;
+    W patch_w, proj;
+    std::vector<Block> blk;
+    std::vector<float> pos_table;      // [2][table][embd]
+    int table = 0;
+    float* freqs = nullptr;
+    std::vector<float> rows;           // encoded rows of the current prompt, row-major n_embd(LM) each
+    cudaStream_t st = nullptr;
+
+    bool up(const TensorInfo* t, W& w, std::string& err) {
+        if (!t) { err = "mmproj tensor missing"; return false; }
+        if (!type_supported(t->type)) { err = "mmproj tensor " + t->name + " has an unsupported type"; return false; }
+        w.type = t->type; w.K = static_cast<int>(t->ne[0]); w.N = static_cast<int>(t->rows());
+        CK(cudaMalloc(&w.p, t->bytes));
+        allocs.push_back(w.p);
+        CK(cudaMemcpy(w.p, t->data, t->bytes, cudaMemcpyHostToDevice));
+        return true;
+    }
+    bool upf(const std::string& name, float*& out, std::string& err) {
+        const TensorInfo* t = f->tensor(name);
+        if (!t) { err = "mmproj tensor " + name + " missing"; return false; }
+        std::vector<float> h(t->elements());
+        dequant_row(t->type, t->data, t->elements(), h.data());
+        CK(cudaMalloc(&out, h.size() * 4));
+        allocs.push_back(out);
+        CK(cudaMemcpy(out, h.data(), h.size() * 4, cudaMemcpyHostToDevice));
+        return true;
+    }
+    float scalar(const std::string& name, float dflt) {
+        const TensorInfo* t = f->tensor(name);
+        if (!t) return dflt;
+        float v = dflt;
+        dequant_row(t->type, t->data, 1, &v);
+        return v;
+    }
+    Clip clip(const std::string& base) { Clip c; c.imin = scalar(base + ".input_min", c.imin); c.imax = scalar(base + ".input_max", c.imax); c.omin = scalar(base + ".output_min", c.omin); c.omax = scalar(base + ".output_max", c.omax); return c; }
+
+    bool load(const std::string& path, std::string& err) {
+        f = GgufFile::open(path, err);
+        if (!f) return false;
+        const std::string pt = f->str("clip.vision.projector_type", f->str("clip.projector_type"));
+        if (pt != "gemma4v") { err = "the projector file is '" + pt + "', strata-gemma reads gemma4v"; return false; }
+        depth = static_cast<int>(f->inum("clip.vision.block_count", 16));
+        embd = static_cast<int>(f->inum("clip.vision.embedding_length", 768));
+        heads = static_cast<int>(f->inum("clip.vision.attention.head_count", 12));
+        hd = embd / heads;
+        patch = static_cast<int>(f->inum("clip.vision.patch_size", 16));
+        merge = static_cast<int>(f->inum("clip.vision.projector.scale_factor", 3));
+        out_dim = static_cast<int>(f->inum("clip.vision.projection_dim", 2560));
+        ffn = static_cast<int>(f->inum("clip.vision.feed_forward_length", 3072));
+        eps = static_cast<float>(f->num("clip.vision.attention.layer_norm_epsilon", 1e-6));
+        if (merge != 3 || hd != 64) { err = "unsupported tower geometry"; return false; }
+        CK(cudaSetDevice(device));
+        CK(cudaStreamCreate(&st));
+        if (!up(f->tensor("v.patch_embd.weight"), patch_w, err) || !up(f->tensor("mm.input_projection.weight"), proj, err)) return false;
+        const TensorInfo* pt2 = f->tensor("v.position_embd.weight");
+        if (!pt2) { err = "v.position_embd.weight missing"; return false; }
+        pos_table.resize(pt2->elements());
+        dequant_row(pt2->type, pt2->data, pt2->elements(), pos_table.data());
+        table = static_cast<int>(pt2->ne[1]);
+        blk.resize(static_cast<size_t>(depth));
+        for (int i = 0; i < depth; ++i) {
+            const std::string p = "v.blk." + std::to_string(i) + ".";
+            Block& b = blk[i];
+            if (!up(f->tensor(p + "attn_q.weight"), b.q, err) || !up(f->tensor(p + "attn_k.weight"), b.k, err) || !up(f->tensor(p + "attn_v.weight"), b.v, err) || !up(f->tensor(p + "attn_out.weight"), b.o, err) ||
+                !up(f->tensor(p + "ffn_gate.weight"), b.gate, err) || !up(f->tensor(p + "ffn_up.weight"), b.up, err) || !up(f->tensor(p + "ffn_down.weight"), b.down, err)) return false;
+            if (!upf(p + "ln1.weight", b.ln1, err) || !upf(p + "ln2.weight", b.ln2, err) || !upf(p + "attn_q_norm.weight", b.qn, err) || !upf(p + "attn_k_norm.weight", b.kn, err) ||
+                !upf(p + "attn_post_norm.weight", b.apn, err) || !upf(p + "ffn_post_norm.weight", b.fpn, err)) return false;
+            b.cq = clip(p + "attn_q"); b.ck = clip(p + "attn_k"); b.cv = clip(p + "attn_v"); b.co = clip(p + "attn_out");
+            b.cg = clip(p + "ffn_gate"); b.cu = clip(p + "ffn_up"); b.cd = clip(p + "ffn_down");
+        }
+        std::vector<float> fr(static_cast<size_t>(hd / 4));
+        for (int i = 0; i < hd / 4; ++i) fr[i] = std::pow(100.f, -2.f * i / (hd / 2));
+        CK(cudaMalloc(&freqs, fr.size() * 4));
+        allocs.push_back(freqs);
+        CK(cudaMemcpy(freqs, fr.data(), fr.size() * 4, cudaMemcpyHostToDevice));
+        return true;
+    }
+
+    void target_size(int w, int h, int& tw, int& th) const {
+        const int align = patch * merge;
+        const double area = static_cast<double>(align) * align;
+        const double min_px = min_tokens * area, max_px = std::max(min_tokens, max_tokens) * area;
+        auto round_al = [&](double x) { return static_cast<int>(std::nearbyint(x / align)) * align; };
+        int wb = round_al(w), hb = round_al(h);
+        if (static_cast<double>(wb) * hb > max_px) {
+            const double beta = std::sqrt(static_cast<double>(w) * h / max_px);
+            wb = static_cast<int>(std::floor(w / beta / align)) * align;
+            hb = static_cast<int>(std::floor(h / beta / align)) * align;
+        } else if (static_cast<double>(wb) * hb < min_px) {
+            const double beta = std::sqrt(min_px / (static_cast<double>(w) * h));
+            wb = static_cast<int>(std::ceil(w * beta / align)) * align;
+            hb = static_cast<int>(std::ceil(h * beta / align)) * align;
+        }
+        tw = std::max(wb, align); th = std::max(hb, align);
+    }
+
+    bool linear(const W& w, const Clip& c, const float* in, float* out, int n, float* scratch, std::string& err) {
+        const float* src = in;
+        const bool cin = c.imin > -1e38f || c.imax < 1e38f;
+        if (cin) {
+            CK(cudaMemcpyAsync(scratch, in, static_cast<size_t>(n) * w.K * 4, cudaMemcpyDeviceToDevice, st));
+            k_clamp<<<4096, 256, 0, st>>>(scratch, static_cast<size_t>(n) * w.K, c.imin, c.imax);
+            src = scratch;
+        }
+        launch_mmvq(w.type, w.p, w.N, w.K, nullptr, src, out, n, st);
+        if (c.omin > -1e38f || c.omax < 1e38f) k_clamp<<<4096, 256, 0, st>>>(out, static_cast<size_t>(n) * w.N, c.omin, c.omax);
+        return true;
+    }
+
+    // rgb: w x h (multiples of 48) -> rows [tokens x out_dim]
+    bool encode(const uint8_t* rgb, int w, int h, std::vector<float>& out, std::string& err) {
+        const int align = patch * merge;
+        if (w % align || h % align || w <= 0 || h <= 0) { err = "picture size is not a multiple of " + std::to_string(align); return false; }
+        const int gw = w / patch, gh = h / patch;
+        const int N = gw * gh, E = embd, T = N / (merge * merge);
+        if (gw > table || gh > table) { err = "picture larger than the position tables"; return false; }
+        // host: patches in merge-group order, the positions and the patch coordinates
+        std::vector<float> patches(static_cast<size_t>(N) * 3 * patch * patch), pos(static_cast<size_t>(N) * E);
+        std::vector<int> px(static_cast<size_t>(N)), py(static_cast<size_t>(N));
+        int row = 0;
+        for (int by = 0; by < gh / merge; ++by)
+            for (int bx = 0; bx < gw / merge; ++bx)
+                for (int dy = 0; dy < merge; ++dy)
+                    for (int dx = 0; dx < merge; ++dx, ++row) {
+                        const int y0 = by * merge + dy, x0 = bx * merge + dx;
+                        px[row] = x0; py[row] = y0;
+                        float* d = &patches[static_cast<size_t>(row) * 3 * patch * patch];
+                        for (int c = 0; c < 3; ++c)
+                            for (int y = 0; y < patch; ++y)
+                                for (int x = 0; x < patch; ++x) d[c * patch * patch + y * patch + x] = rgb[((static_cast<size_t>(y0) * patch + y) * w + static_cast<size_t>(x0) * patch + x) * 3 + c] / 255.f * 2.f - 1.f;
+                        const float* ax = &pos_table[static_cast<size_t>(x0) * E];
+                        const float* ay = &pos_table[(static_cast<size_t>(table) + y0) * E];
+                        float* dp = &pos[static_cast<size_t>(row) * E];
+                        for (int i = 0; i < E; ++i) dp[i] = ax[i] + ay[i];
+                    }
+        CK(cudaSetDevice(device));
+        std::vector<void*> tmp;
+        auto A = [&](size_t bytes) -> void* { void* p = nullptr; if (cudaMalloc(&p, bytes) != cudaSuccess) return nullptr; tmp.push_back(p); return p; };
+        float *x = (float*)A(size_t(N) * E * 4), *xn = (float*)A(size_t(N) * E * 4), *q = (float*)A(size_t(N) * E * 4), *k = (float*)A(size_t(N) * E * 4), *v = (float*)A(size_t(N) * E * 4);
+        float *o = (float*)A(size_t(N) * E * 4), *g = (float*)A(size_t(N) * ffn * 4), *u = (float*)A(size_t(N) * ffn * 4), *sc = (float*)A(size_t(N) * ffn * 4), *dp = (float*)A(size_t(N) * E * 4);
+        __half *kc = (__half*)A(size_t(N) * E * 2), *vc = (__half*)A(size_t(N) * E * 2);
+        float* part = (float*)A(size_t(N) * heads * (hd + 2) * 4);
+        int *dpx = (int*)A(size_t(N) * 4), *dpy = (int*)A(size_t(N) * 4), *dpos = (int*)A(size_t(N) * 4);
+        float* pooled = (float*)A(size_t(T) * E * 4);
+        float* feat = (float*)A(size_t(T) * out_dim * 4);
+        bool ok = x && xn && q && k && v && o && g && u && sc && dp && kc && vc && part && dpx && dpy && dpos && pooled && feat;
+        if (!ok) { for (void* p : tmp) cudaFree(p); err = "out of memory for the picture tower"; return false; }
+        auto done = [&](bool r) { cudaStreamSynchronize(st); for (void* p : tmp) cudaFree(p); return r; };
+        cudaMemcpyAsync(dpx, px.data(), size_t(N) * 4, cudaMemcpyHostToDevice, st);
+        cudaMemcpyAsync(dpy, py.data(), size_t(N) * 4, cudaMemcpyHostToDevice, st);
+        std::vector<int> all(static_cast<size_t>(N), N - 1);
+        cudaMemcpyAsync(dpos, all.data(), size_t(N) * 4, cudaMemcpyHostToDevice, st);
+        cudaMemcpyAsync(xn, patches.data(), patches.size() * 4, cudaMemcpyHostToDevice, st);
+        cudaMemcpyAsync(o, pos.data(), pos.size() * 4, cudaMemcpyHostToDevice, st);
+        launch_mmvq(patch_w.type, patch_w.p, E, 3 * patch * patch, nullptr, xn, x, N, st);
+        launch_add(x, o, size_t(N) * E, st);
+        Clip none;
+        for (int i = 0; i < depth; ++i) {
+            Block& b = blk[i];
+            launch_rms(x, b.ln1, nullptr, xn, N, E, eps, st);
+            linear(b.q, b.cq, xn, q, N, sc, err); linear(b.k, b.ck, xn, k, N, sc, err); linear(b.v, b.cv, xn, v, N, sc, err);
+            launch_rms(q, b.qn, nullptr, q, N * heads, hd, eps, st);
+            launch_rms(k, b.kn, nullptr, k, N * heads, hd, eps, st);
+            launch_rms(v, nullptr, nullptr, v, N * heads, hd, eps, st);
+            k_vrope<<<dim3(N, heads), 32, 0, st>>>(q, heads, hd, dpx, dpy, freqs);
+            k_vrope<<<dim3(N, heads), 32, 0, st>>>(k, heads, hd, dpx, dpy, freqs);
+            k_tocache<<<4096, 256, 0, st>>>(k, v, N, heads, hd, kc, vc);
+            launch_attention(q, kc, vc, o, part, N, heads, heads, hd, N, 0, 1.0f, dpos, 1, st);
+            linear(b.o, b.co, o, dp, N, sc, err);
+            launch_rms(dp, b.apn, x, x, N, E, eps, st);
+            launch_rms(x, b.ln2, nullptr, xn, N, E, eps, st);
+            linear(b.gate, b.cg, xn, g, N, sc, err); linear(b.up, b.cu, xn, u, N, sc, err);
+            launch_geglu(g, u, g, size_t(N) * ffn, true, st);
+            linear(b.down, b.cd, g, dp, N, sc, err);
+            launch_rms(dp, b.fpn, x, x, N, E, eps, st);
+        }
+        k_pool<<<4096, 256, 0, st>>>(x, pooled, T, E, std::sqrt(static_cast<float>(E)) / 9.f);
+        launch_rms(pooled, nullptr, nullptr, pooled, T, E, eps, st);
+        launch_mmvq(proj.type, proj.p, out_dim, E, nullptr, pooled, feat, T, st);
+        out.resize(static_cast<size_t>(T) * out_dim);
+        cudaMemcpyAsync(out.data(), feat, out.size() * 4, cudaMemcpyDeviceToHost, st);
+        const cudaError_t e = cudaStreamSynchronize(st);
+        if (e != cudaSuccess) { err = std::string("CUDA: ") + cudaGetErrorString(e); return done(false); }
+        return done(true);
+    }
+
+    bool decode(const std::string& path, std::vector<uint8_t>& rgb, int& w, int& h, std::string& err) {
+        int n = 0;
+        uint8_t* d = stbi_load(path.c_str(), &w, &h, &n, 4);
+        if (!d) { err = "cannot decode " + path; return false; }
+        rgb.resize(static_cast<size_t>(w) * h * 3);
+        for (size_t i = 0; i < static_cast<size_t>(w) * h; ++i) {   // transparent pixels become white
+            const int a = d[4 * i + 3];
+            for (int c = 0; c < 3; ++c) rgb[3 * i + c] = static_cast<uint8_t>((d[4 * i + c] * a + 255 * (255 - a) + 127) / 255);
+        }
+        stbi_image_free(d);
+        return true;
+    }
+};
+
+VisionEncoder::VisionEncoder() : p_(new Impl) {}
+VisionEncoder::~VisionEncoder() {
+    if (!p_) return;
+    cudaSetDevice(p_->device);
+    for (void* a : p_->allocs) cudaFree(a);
+    if (p_->st) cudaStreamDestroy(p_->st);
+}
+int VisionEncoder::n_embd() const { return p_->out_dim; }
+
+std::unique_ptr<VisionEncoder> VisionEncoder::create(const std::string& mmproj, int device, int min_tokens, int max_tokens, std::string& err) {
+    std::unique_ptr<VisionEncoder> v(new VisionEncoder());
+    v->p_->device = device;
+    if (min_tokens > 0) v->p_->min_tokens = min_tokens;
+    if (max_tokens > 0) v->p_->max_tokens = max_tokens;
+    if (!v->p_->load(mmproj, err)) return nullptr;
+    return v;
+}
+bool VisionEncoder::encode_rgb(const uint8_t* rgb, int w, int h, std::vector<float>& out, std::string& err) { return p_->encode(rgb, w, h, out, err); }
+void VisionEncoder::copy_row(int row, float* dst) const { std::memcpy(dst, &p_->rows[static_cast<size_t>(row) * p_->out_dim], static_cast<size_t>(p_->out_dim) * 4); }
+
+bool VisionEncoder::build_prompt(const std::vector<int>& ids, const std::vector<std::string>& files, int image_token, int begin_token, int end_token, PromptRows& out, std::string& err) {
+    Impl& s = *p_;
+    s.rows.clear();
+    out.ids.clear(); out.counts.clear(); out.row_of.clear();
+    size_t next = 0;
+    for (size_t i = 0; i < ids.size(); ++i) {
+        if (ids[i] != image_token) { out.ids.push_back(ids[i]); out.row_of.push_back(-1); continue; }
+        if (next >= files.size()) { err = "more image placeholders than files"; return false; }
+        std::vector<uint8_t> rgb, small;
+        int w = 0, h = 0;
+        if (!s.decode(files[next++], rgb, w, h, err)) return false;
+        if (std::max(w, h) > 200 * std::min(w, h)) { err = "picture aspect ratio is too extreme"; return false; }
+        int tw, th;
+        s.target_size(w, h, tw, th);
+        if (tw != w || th != h) { resize_rgb(rgb, w, h, small, tw, th); } else small = rgb;
+        std::vector<float> feat;
+        if (!s.encode(small.data(), tw, th, feat, err)) return false;
+        const int n = static_cast<int>(feat.size() / s.out_dim), base = static_cast<int>(s.rows.size() / s.out_dim);
+        s.rows.insert(s.rows.end(), feat.begin(), feat.end());
+        if (begin_token >= 0) { out.ids.push_back(begin_token); out.row_of.push_back(-1); }
+        for (int r = 0; r < n; ++r) { out.ids.push_back(image_token); out.row_of.push_back(base + r); }
+        if (end_token >= 0) { out.ids.push_back(end_token); out.row_of.push_back(-1); }
+        out.counts.push_back(n);
+    }
+    return true;
+}
+
+}  // namespace strata::gemma

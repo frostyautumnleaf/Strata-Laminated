@@ -1,0 +1,471 @@
+#include "gemma_engine.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <cuda_runtime.h>
+
+namespace strata::gemma {
+
+#define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { err = std::string("CUDA: ") + cudaGetErrorString(e_) + " at " #x; return false; } } while (0)
+#define CKV(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { fprintf(stderr, "strata-gemma: CUDA: %s at %s\n", cudaGetErrorString(e_), #x); } } while (0)
+
+bool read_config(const GgufFile& f, ModelCfg& c, std::string& err) {
+    const std::string a = f.str("general.architecture");
+    if (a == "gemma4") c.arch = Arch::Gemma4;
+    else if (a == "muse-glimmer") c.arch = Arch::Muse;
+    else { err = "strata-gemma runs gemma4 and muse-glimmer files; this one is '" + a + "'"; return false; }
+    const std::string p = a + ".";
+    c.n_layers = static_cast<int>(f.inum(p + "block_count", 0));
+    c.n_embd = static_cast<int>(f.inum(p + "embedding_length", 0));
+    c.n_head = static_cast<int>(f.inum(p + "attention.head_count", 0));
+    if (const auto* v = f.arr(p + "attention.head_count_kv")) c.n_kv = static_cast<int>((*v)[0]);
+    else c.n_kv = static_cast<int>(f.inum(p + "attention.head_count_kv", c.n_head));
+    c.eps = static_cast<float>(f.num(p + "attention.layer_norm_rms_epsilon", 1e-6));
+    c.window = static_cast<int>(f.inum(p + "attention.sliding_window", 0));
+    c.softcap = static_cast<float>(f.num(p + "final_logit_softcapping", 0.0));
+    const auto* pat = f.arr(p + "attention.sliding_window_pattern");
+    if (!pat || static_cast<int>(pat->size()) < c.n_layers) { err = "the file has no sliding_window_pattern"; return false; }
+    c.swa.assign(static_cast<size_t>(c.n_layers), 0);
+    for (int i = 0; i < c.n_layers; ++i) c.swa[i] = (*pat)[i] != 0.0;
+    const TensorInfo* te = f.tensor("token_embd.weight");
+    if (!te) { err = "token_embd.weight missing"; return false; }
+    c.n_vocab = static_cast<int>(te->ne[1]);
+    c.head_dim.assign(static_cast<size_t>(c.n_layers), 0);
+    c.n_ff.assign(static_cast<size_t>(c.n_layers), 0);
+    c.kv_src.assign(static_cast<size_t>(c.n_layers), -1);
+    for (int i = 0; i < c.n_layers; ++i) {
+        const TensorInfo* qn = f.tensor("blk." + std::to_string(i) + ".attn_q_norm.weight");
+        const TensorInfo* g = f.tensor("blk." + std::to_string(i) + ".ffn_gate.weight");
+        if (!qn || !g) { err = "layer " + std::to_string(i) + " lacks attn_q_norm or ffn_gate"; return false; }
+        c.head_dim[i] = static_cast<int>(qn->ne[0]);
+        c.n_ff[i] = static_cast<int>(g->ne[1]);
+    }
+    if (c.arch == Arch::Gemma4) {
+        c.ple_dim = static_cast<int>(f.inum(p + "embedding_length_per_layer_input", 0));
+        c.attn_scale = 1.f;
+        c.embed_scale = std::sqrt(static_cast<float>(c.n_embd));
+        c.gelu = true; c.v_norm = true;
+        c.base_full = static_cast<float>(f.num(p + "rope.freq_base", 1e6));
+        c.base_swa = static_cast<float>(f.num(p + "rope.freq_base_swa", 1e4));
+        c.post_eps = c.eps;
+        const int shared = static_cast<int>(f.inum(p + "attention.shared_kv_layers", 0));
+        for (int i = c.n_layers - shared; i < c.n_layers; ++i) {
+            int src = -1;
+            for (int j = c.n_layers - shared - 1; j >= 0; --j) if (c.swa[j] == c.swa[i]) { src = j; break; }
+            if (src < 0) { err = "no layer to share the KV cache of layer " + std::to_string(i); return false; }
+            c.kv_src[i] = src;
+        }
+    } else {
+        c.logit_scale = static_cast<float>(f.num(p + "logit_scale", 1.0));
+        c.attn_scale = 1.f / std::sqrt(static_cast<float>(c.head_dim[0]));
+        c.gelu = false; c.embed_norm = true; c.attn_gate = true; c.v_norm = false;
+        c.base_full = c.base_swa = static_cast<float>(f.num(p + "rope.freq_base", 1e4));
+        c.post_eps = 1e-8f;
+    }
+    return true;
+}
+
+namespace {
+
+struct W { void* p = nullptr; int type = 0, N = 0, K = 0; size_t bytes = 0; };
+
+struct LayerW {
+    W q, k, v, o, gate, up, down, agate, inp_gate, proj;
+    float *attn_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr, *post_attn = nullptr, *ffn_norm = nullptr, *post_ffn = nullptr, *post_norm = nullptr;
+    float out_scale = 1.f;
+};
+
+struct KV { __half *k = nullptr, *v = nullptr; int cap = 0; };
+
+struct Gpu {
+    int dev = 0, l0 = 0, l1 = 0;
+    cudaStream_t st = nullptr;
+    std::vector<LayerW> L;
+    std::vector<KV> kv;                 // indexed by global layer; empty entries for layers that borrow
+    std::vector<void*> allocs;
+    float *x = nullptr, *xn = nullptr, *tmp = nullptr, *q = nullptr, *k = nullptr, *v = nullptr, *att = nullptr, *gate = nullptr, *ffg = nullptr, *ffu = nullptr, *pg = nullptr;
+    float *pli = nullptr, *tmpw = nullptr, *part = nullptr, *logits = nullptr, *ple_norm = nullptr, *out_norm = nullptr, *f_full = nullptr, *f_swa = nullptr;
+    Q81* xq = nullptr; int* pos = nullptr;
+    W ple_proj, head;
+    bool first = false, last = false;
+};
+
+}  // namespace
+
+struct Engine::Impl {
+    std::unique_ptr<GgufFile> f;
+    ModelCfg c;
+    Options o;
+    std::vector<Gpu> g;
+    std::vector<std::vector<float>>* trace = nullptr;
+    double last_ms = 0;
+    std::string info;
+    const TensorInfo *tok = nullptr, *ple_tab = nullptr;
+    std::vector<float> rope_factors;
+    // host scratch
+    std::vector<float> ple_host;
+    std::vector<int> pos_host;
+
+    bool upload(Gpu& gp, const TensorInfo* t, W& w, std::string& err) {
+        if (!t) { err = "tensor missing"; return false; }
+        if (!type_supported(t->type)) { err = "tensor " + t->name + " has the unsupported type " + std::to_string(t->type); return false; }
+        w.type = t->type; w.K = static_cast<int>(t->ne[0]); w.N = static_cast<int>(t->rows()); w.bytes = t->bytes;
+        CK(cudaMalloc(&w.p, t->bytes));
+        gp.allocs.push_back(w.p);
+        // copy in slices so that the page cache is not asked for the whole file at once
+        const size_t step = 256u << 20;
+        for (size_t off = 0; off < t->bytes; off += step) CK(cudaMemcpy(static_cast<uint8_t*>(w.p) + off, t->data + off, std::min(step, t->bytes - off), cudaMemcpyHostToDevice));
+        return true;
+    }
+    bool upload_f32(Gpu& gp, const TensorInfo* t, float*& out, std::string& err) {
+        if (!t) { err = "norm tensor missing"; return false; }
+        std::vector<float> h(t->elements());
+        dequant_row(t->type, t->data, t->elements(), h.data());
+        CK(cudaMalloc(&out, h.size() * 4));
+        gp.allocs.push_back(out);
+        CK(cudaMemcpy(out, h.data(), h.size() * 4, cudaMemcpyHostToDevice));
+        return true;
+    }
+    template <class T> bool alloc(Gpu& gp, T*& p, size_t n, std::string& err) {
+        CK(cudaMalloc(&p, n * sizeof(T)));
+        gp.allocs.push_back(p);
+        return true;
+    }
+    const TensorInfo* t(const std::string& n) const { return f->tensor(n); }
+    const TensorInfo* tl(int il, const char* n) const { return f->tensor("blk." + std::to_string(il) + "." + n); }
+
+    size_t layer_bytes(int il) const {
+        size_t b = 0;
+        for (const auto& ti : f->tensors()) {
+            const std::string pre = "blk." + std::to_string(il) + ".";
+            if (ti.name.compare(0, pre.size(), pre) == 0) b += ti.bytes;
+        }
+        return b;
+    }
+    size_t kv_bytes(int il) const {
+        if (c.kv_src[il] >= 0) return 0;
+        const int cap = c.swa[il] ? std::min(o.ctx, c.window + std::max(o.chunk, 4096)) : o.ctx;
+        return static_cast<size_t>(2) * c.n_kv * cap * c.head_dim[il] * 2;
+    }
+
+    bool plan(std::string& err) {
+        const int ng = static_cast<int>(o.gpus.size());
+        std::vector<int> split = o.split;
+        if (c.arch == Arch::Gemma4 && ng > 1 && split.empty()) { /* the shared KV cache keeps a Gemma 4 on one card unless asked */ split.assign(1, c.n_layers); }
+        if (split.empty()) {
+            std::vector<double> room(static_cast<size_t>(ng));
+            for (int i = 0; i < ng; ++i) {
+                CK(cudaSetDevice(o.gpus[i]));
+                size_t fr = 0, tot = 0;
+                CK(cudaMemGetInfo(&fr, &tot));
+                room[i] = static_cast<double>(fr) - static_cast<double>(o.reserve_mib << 20) - 700e6;
+            }
+            const size_t head_bytes = (t("output.weight") ? t("output.weight") : t("token_embd.weight"))->bytes;
+            room[ng - 1] -= static_cast<double>(head_bytes) + 600e6;
+            int il = 0;
+            for (int i = 0; i < ng && il < c.n_layers; ++i) {
+                int n = 0;
+                double used = 0;
+                while (il + n < c.n_layers) {
+                    const double need = static_cast<double>(layer_bytes(il + n) + kv_bytes(il + n));
+                    if (used + need > room[i] && !(n == 0 && false)) break;
+                    used += need; ++n;
+                }
+                if (i == ng - 1) { n = c.n_layers - il; if (used > room[i]) { /* does not fit: reported below */ } }
+                split.push_back(n);
+                il += n;
+            }
+            if (il < c.n_layers) {
+                err = "the model does not fit the VRAM of the " + std::to_string(ng) + " GPU(s) named (" + std::to_string(c.n_layers - il) + " layers over); name more GPUs or a smaller --ctx";
+                return false;
+            }
+        }
+        int tot = 0;
+        for (int s : split) tot += s;
+        if (tot != c.n_layers || static_cast<int>(split.size()) > ng) { err = "the layer split does not add up to the model's " + std::to_string(c.n_layers) + " layers"; return false; }
+        g.resize(split.size());
+        int il = 0;
+        for (size_t i = 0; i < split.size(); ++i) { g[i].dev = o.gpus[i]; g[i].l0 = il; il += split[i]; g[i].l1 = il; g[i].first = i == 0; g[i].last = i + 1 == split.size(); }
+        // a shared KV cache must live on the card of its consumers
+        for (int l = 0; l < c.n_layers; ++l) if (c.kv_src[l] >= 0) {
+            for (auto& gp : g) if (l >= gp.l0 && l < gp.l1 && !(c.kv_src[l] >= gp.l0 && c.kv_src[l] < gp.l1)) { err = "layer " + std::to_string(l) + " borrows the KV cache of layer " + std::to_string(c.kv_src[l]) + " on another GPU: use one GPU for this model"; return false; }
+        }
+        return true;
+    }
+
+    bool load_gpu(Gpu& gp, std::string& err) {
+        CK(cudaSetDevice(gp.dev));
+        CK(cudaStreamCreate(&gp.st));
+        gp.L.resize(static_cast<size_t>(gp.l1 - gp.l0));
+        gp.kv.assign(static_cast<size_t>(c.n_layers), KV{});
+        for (int il = gp.l0; il < gp.l1; ++il) {
+            LayerW& L = gp.L[il - gp.l0];
+            const bool own = c.kv_src[il] < 0;
+            if (!upload(gp, tl(il, "attn_q.weight"), L.q, err) || !upload(gp, tl(il, "attn_output.weight"), L.o, err) || !upload(gp, tl(il, "ffn_gate.weight"), L.gate, err) ||
+                !upload(gp, tl(il, "ffn_up.weight"), L.up, err) || !upload(gp, tl(il, "ffn_down.weight"), L.down, err)) { err = "layer " + std::to_string(il) + ": " + err; return false; }
+            if (own) {
+                if (!upload(gp, tl(il, "attn_k.weight"), L.k, err)) return false;
+                if (tl(il, "attn_v.weight")) { if (!upload(gp, tl(il, "attn_v.weight"), L.v, err)) return false; }
+            }
+            if (c.attn_gate && !upload(gp, tl(il, "attn_gate.weight"), L.agate, err)) return false;
+            if (!upload_f32(gp, tl(il, "attn_norm.weight"), L.attn_norm, err) || !upload_f32(gp, tl(il, "attn_q_norm.weight"), L.q_norm, err) ||
+                !upload_f32(gp, tl(il, "post_attention_norm.weight"), L.post_attn, err) || !upload_f32(gp, tl(il, "ffn_norm.weight"), L.ffn_norm, err) ||
+                !upload_f32(gp, tl(il, "post_ffw_norm.weight"), L.post_ffn, err)) return false;
+            if (own && !upload_f32(gp, tl(il, "attn_k_norm.weight"), L.k_norm, err)) return false;
+            if (c.ple_dim) {
+                if (!upload(gp, tl(il, "inp_gate.weight"), L.inp_gate, err) || !upload(gp, tl(il, "proj.weight"), L.proj, err) || !upload_f32(gp, tl(il, "post_norm.weight"), L.post_norm, err)) return false;
+                const TensorInfo* s = tl(il, "layer_output_scale.weight");
+                if (s) { float v; dequant_row(s->type, s->data, 1, &v); L.out_scale = v; }
+            }
+            if (own) {
+                KV& k = gp.kv[il];
+                k.cap = c.swa[il] ? std::min(o.ctx, c.window + std::max(o.chunk, 4096)) : o.ctx;
+                const size_t n = static_cast<size_t>(c.n_kv) * k.cap * c.head_dim[il];
+                CK(cudaMalloc(&k.k, n * 2)); CK(cudaMalloc(&k.v, n * 2));
+                gp.allocs.push_back(k.k); gp.allocs.push_back(k.v);
+            }
+        }
+        const size_t N = static_cast<size_t>(o.chunk);
+        const size_t E = static_cast<size_t>(c.n_embd), QH = static_cast<size_t>(c.n_head) * c.max_hd(), KH = static_cast<size_t>(c.n_kv) * c.max_hd(), FF = static_cast<size_t>(c.max_ff());
+        const size_t kmax = std::max({E, QH, FF});
+        const size_t PLw = static_cast<size_t>(c.ple_dim) * c.n_layers;
+        if (!alloc(gp, gp.x, N * E, err) || !alloc(gp, gp.xn, N * E, err) || !alloc(gp, gp.tmp, N * E, err) || !alloc(gp, gp.q, N * QH, err) || !alloc(gp, gp.k, N * KH, err) ||
+            !alloc(gp, gp.v, N * KH, err) || !alloc(gp, gp.att, N * QH, err) || !alloc(gp, gp.ffg, N * FF, err) || !alloc(gp, gp.ffu, N * FF, err) ||
+            !alloc(gp, gp.xq, N * kmax / 32, err) || !alloc(gp, gp.pos, N, err) || !alloc(gp, gp.part, static_cast<size_t>(c.n_head) * (c.max_hd() + 2) * 512, err)) return false;
+        if (c.attn_gate && !alloc(gp, gp.gate, N * QH, err)) return false;
+        if (c.ple_dim) {
+            if (!alloc(gp, gp.pg, N * c.ple_dim, err) || !alloc(gp, gp.pli, N * PLw, err)) return false;
+        }
+        // rope frequency tables
+        auto table = [&](float base, int hd, const std::vector<float>* factors, float*& dst) -> bool {
+            std::vector<float> h(static_cast<size_t>(hd / 2));
+            for (int i = 0; i < hd / 2; ++i) {
+                h[i] = std::pow(base, -2.0f * i / hd);
+                if (factors && i < static_cast<int>(factors->size()) && (*factors)[i] != 0.f) h[i] /= (*factors)[i];
+            }
+            CK(cudaMalloc(&dst, h.size() * 4));
+            gp.allocs.push_back(dst);
+            CK(cudaMemcpy(dst, h.data(), h.size() * 4, cudaMemcpyHostToDevice));
+            return true;
+        };
+        int hd_full = 0, hd_swa = 0;
+        for (int il = 0; il < c.n_layers; ++il) (c.swa[il] ? hd_swa : hd_full) = c.head_dim[il];
+        if (hd_full && !table(c.base_full, hd_full, rope_factors.empty() ? nullptr : &rope_factors, gp.f_full)) return false;
+        if (hd_swa && !table(c.base_swa, hd_swa, nullptr, gp.f_swa)) return false;
+        if (gp.first && c.ple_dim) {
+            if (!upload(gp, t("per_layer_model_proj.weight"), gp.ple_proj, err) || !upload_f32(gp, t("per_layer_proj_norm.weight"), gp.ple_norm, err)) return false;
+            if (!alloc(gp, gp.tmpw, N * PLw, err)) return false;
+        }
+        if (gp.last) {
+            if (!upload(gp, t("output.weight") ? t("output.weight") : t("token_embd.weight"), gp.head, err) || !upload_f32(gp, t("output_norm.weight"), gp.out_norm, err)) return false;
+            if (!alloc(gp, gp.logits, static_cast<size_t>(MAX_COLS) * c.n_vocab, err)) return false;
+        }
+        return true;
+    }
+
+    void dbg(Gpu& gp, const char* what, const float* p, size_t cnt, int il) {
+        static const bool on = getenv("GEMMA_DEBUG") != nullptr;
+        if (!on || il != 0) return;
+        cudaStreamSynchronize(gp.st);
+        if (const char* dd = getenv("GEMMA_DUMP")) { std::vector<float> hh(cnt); cudaMemcpy(hh.data(), p, cnt * 4, cudaMemcpyDeviceToHost); FILE* fo = fopen((std::string(dd) + "/" + what).c_str(), "wb"); fwrite(hh.data(), 4, cnt, fo); fclose(fo); }
+        std::vector<float> h(cnt);
+        cudaMemcpy(h.data(), p, cnt * 4, cudaMemcpyDeviceToHost);
+        size_t nan = 0; double ss = 0;
+        for (float v : h) { if (std::isnan(v) || std::isinf(v)) ++nan; else ss += double(v) * v; }
+        size_t mi = 0; for (size_t i = 0; i < cnt; ++i) if (std::fabs(h[i]) > std::fabs(h[mi])) mi = i;
+        fprintf(stderr, "dbg L%d %-10s nan=%zu norm=%.4f first=%.5f max=%.3f@%zu\n", il, what, nan, std::sqrt(ss), h[0], h[mi], mi);
+    }
+    bool run_layers(Gpu& gp, int n, int pos0, std::string& err) {
+        const int E = c.n_embd, H = c.n_head, KVH = c.n_kv;
+        cudaStream_t s = gp.st;
+        for (int il = gp.l0; il < gp.l1; ++il) {
+            const LayerW& L = gp.L[il - gp.l0];
+            const int hd = c.head_dim[il], QD = H * hd, KD = KVH * hd, FF = c.n_ff[il];
+            const bool own = c.kv_src[il] < 0;
+            const int src = own ? il : c.kv_src[il];
+            const int mode = c.rope_mode(il);
+            const float* fr = c.swa[il] ? gp.f_swa : gp.f_full;
+            launch_rms(gp.x, L.attn_norm, nullptr, gp.xn, n, E, c.eps, s);
+            dbg(gp, "attn_norm", gp.xn, size_t(n) * E, il);
+            launch_quant(gp.xn, gp.xq, E, n, s);
+            launch_mmvq(L.q.type, L.q.p, QD, E, gp.xq, gp.xn, gp.q, n, s);
+            dbg(gp, "q", gp.q, size_t(n) * QD, il);
+            if (c.attn_gate) launch_mmvq(L.agate.type, L.agate.p, QD, E, gp.xq, gp.xn, gp.gate, n, s);
+            launch_qprep(gp.q, n, H, hd, L.q_norm, c.eps, gp.pos, fr, mode, s);
+            dbg(gp, "qprep", gp.q, size_t(n) * QD, il);
+            if (own) {
+                launch_mmvq(L.k.type, L.k.p, KD, E, gp.xq, gp.xn, gp.k, n, s);
+                if (L.v.p) launch_mmvq(L.v.type, L.v.p, KD, E, gp.xq, gp.xn, gp.v, n, s);
+                const float* vsrc = L.v.p ? gp.v : gp.k;
+                // keys are normed and rotated, values only normed (Gemma 4); a layer without attn_v uses the raw keys as values
+                launch_kvstore(gp.k, vsrc, n, KVH, hd, L.k_norm, c.v_norm, c.eps, gp.pos, fr, mode, gp.kv[il].k, gp.kv[il].v, gp.kv[il].cap, s);
+            }
+            const KV& kv = gp.kv[src];
+            const int keys = c.swa[il] ? std::min(c.window, pos0 + n) : pos0 + n;
+            int nsplit = std::max(1, std::min(32, (keys + 127) / 128));
+            nsplit = std::max(1, std::min(nsplit, 512 / n));
+            launch_attention(gp.q, kv.k, kv.v, gp.att, gp.part, n, H, KVH, hd, kv.cap, c.swa[il] ? c.window : 0, c.attn_scale, gp.pos, nsplit, s);
+            dbg(gp, "attn", gp.att, size_t(n) * QD, il);
+            if (c.attn_gate) launch_sigmoid_mul(gp.att, gp.gate, static_cast<size_t>(n) * QD, s);
+            launch_quant(gp.att, gp.xq, QD, n, s);
+            launch_mmvq(L.o.type, L.o.p, E, QD, gp.xq, gp.att, gp.tmp, n, s);
+            dbg(gp, "o", gp.tmp, size_t(n) * E, il);
+            launch_rms(gp.tmp, L.post_attn, gp.x, gp.x, n, E, c.post_eps, s);
+            dbg(gp, "x_attn", gp.x, size_t(n) * E, il);
+            launch_rms(gp.x, L.ffn_norm, nullptr, gp.xn, n, E, c.eps, s);
+            launch_quant(gp.xn, gp.xq, E, n, s);
+            launch_mmvq(L.gate.type, L.gate.p, FF, E, gp.xq, gp.xn, gp.ffg, n, s);
+            launch_mmvq(L.up.type, L.up.p, FF, E, gp.xq, gp.xn, gp.ffu, n, s);
+            launch_geglu(gp.ffg, gp.ffu, gp.ffg, static_cast<size_t>(n) * FF, c.gelu, s);
+            launch_quant(gp.ffg, gp.xq, FF, n, s);
+            launch_mmvq(L.down.type, L.down.p, E, FF, gp.xq, gp.ffg, gp.tmp, n, s);
+            dbg(gp, "ffn", gp.tmp, size_t(n) * E, il);
+            launch_rms(gp.tmp, L.post_ffn, gp.x, gp.x, n, E, c.post_eps, s);
+            dbg(gp, "x_ffn", gp.x, size_t(n) * E, il);
+            if (c.ple_dim) {
+                const int pd = c.ple_dim;
+                launch_mmvq(L.inp_gate.type, L.inp_gate.p, pd, E, nullptr, gp.x, gp.pg, n, s);
+                launch_ple_gate(gp.pg, gp.pli, gp.pg, n, pd, pd * c.n_layers, il, s);
+                launch_mmvq(L.proj.type, L.proj.p, E, pd, nullptr, gp.pg, gp.tmp, n, s);
+                launch_rms(gp.tmp, L.post_norm, gp.x, gp.x, n, E, c.eps, s);
+                launch_scale(gp.x, L.out_scale, static_cast<size_t>(n) * E, s);
+            }
+            if (trace) {
+                CK(cudaStreamSynchronize(s));
+                std::vector<float> h(static_cast<size_t>(n) * E);
+                CK(cudaMemcpy(h.data(), gp.x, h.size() * 4, cudaMemcpyDeviceToHost));
+                if (static_cast<int>(trace->size()) <= il) trace->resize(static_cast<size_t>(il) + 1);
+                (*trace)[il] = std::move(h);
+            }
+        }
+        return true;
+    }
+
+    bool head(Gpu& gp, int n, bool all, float* out, std::string& err) {
+        cudaStream_t s = gp.st;
+        const int E = c.n_embd, V = c.n_vocab;
+        const int first = all ? 0 : n - 1;
+        for (int r0 = first; r0 < n; r0 += MAX_COLS) {
+            const int m = std::min(MAX_COLS, n - r0);
+            launch_rms(gp.x + static_cast<size_t>(r0) * E, gp.out_norm, nullptr, gp.xn, m, E, c.eps, s);
+            launch_quant(gp.xn, gp.xq, E, m, s);
+            launch_mmvq(gp.head.type, gp.head.p, V, E, gp.xq, gp.xn, gp.logits, m, s);
+            launch_softcap(gp.logits, static_cast<size_t>(m) * V, c.logit_scale, c.softcap, s);
+            CK(cudaMemcpyAsync(out + static_cast<size_t>(r0 - first) * V, gp.logits, static_cast<size_t>(m) * V * 4, cudaMemcpyDeviceToHost, s));
+        }
+        CK(cudaStreamSynchronize(s));
+        return true;
+    }
+
+    bool fwd(const float* emb, const int* ple_ids, int n, int pos0, float* logits, bool all, std::string& err) {
+        if (n <= 0 || n > o.chunk) { err = "a forward pass takes 1.." + std::to_string(o.chunk) + " tokens"; return false; }
+        if (pos0 + n > o.ctx) { err = "the context (" + std::to_string(o.ctx) + " tokens) is full"; return false; }
+        const auto t0 = std::chrono::steady_clock::now();
+        const int E = c.n_embd;
+        pos_host.resize(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) pos_host[i] = pos0 + i;
+        for (size_t gi = 0; gi < g.size(); ++gi) {
+            Gpu& gp = g[gi];
+            CK(cudaSetDevice(gp.dev));
+            CK(cudaMemcpyAsync(gp.pos, pos_host.data(), static_cast<size_t>(n) * 4, cudaMemcpyHostToDevice, gp.st));
+            if (gp.first) {
+                CK(cudaMemcpyAsync(gp.x, emb, static_cast<size_t>(n) * E * 4, cudaMemcpyHostToDevice, gp.st));
+                if (c.ple_dim) {
+                    const int pd = c.ple_dim, nl = c.n_layers, W = pd * nl;
+                    ple_host.resize(static_cast<size_t>(n) * W);
+                    const float k = std::sqrt(static_cast<float>(pd));
+                    for (int i = 0; i < n; ++i) {
+                        const int id = ple_ids ? ple_ids[i] : 0;
+                        dequant_row(ple_tab->type, ple_tab->data + static_cast<size_t>(id) * ple_tab->row_bytes(), static_cast<uint64_t>(W), ple_host.data() + static_cast<size_t>(i) * W);
+                    }
+                    for (auto& v : ple_host) v *= k;
+                    CK(cudaMemcpyAsync(gp.pli, ple_host.data(), ple_host.size() * 4, cudaMemcpyHostToDevice, gp.st));
+                    launch_mmvq(gp.ple_proj.type, gp.ple_proj.p, W, E, nullptr, gp.x, gp.tmpw, n, gp.st);
+                    launch_scale(gp.tmpw, 1.f / std::sqrt(static_cast<float>(E)), static_cast<size_t>(n) * W, gp.st);
+                    launch_rms(gp.tmpw, gp.ple_norm, nullptr, gp.tmpw, n * nl, pd, c.eps, gp.st);
+                    launch_add(gp.pli, gp.tmpw, static_cast<size_t>(n) * W, gp.st);
+                    launch_scale(gp.pli, 0.70710678f, static_cast<size_t>(n) * W, gp.st);
+                    CK(cudaStreamSynchronize(gp.st));   // ple_host is reused by the next call
+                }
+            } else {
+                Gpu& pv = g[gi - 1];
+                CK(cudaStreamSynchronize(pv.st));
+                CK(cudaMemcpyPeerAsync(gp.x, gp.dev, pv.x, pv.dev, static_cast<size_t>(n) * E * 4, gp.st));
+            }
+            if (!run_layers(gp, n, pos0, err)) return false;
+            if (gp.last && logits) { if (!head(gp, n, all, logits, err)) return false; }
+        }
+        for (auto& gp : g) { CK(cudaSetDevice(gp.dev)); CK(cudaStreamSynchronize(gp.st)); }
+        CK(cudaGetLastError());
+        last_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        return true;
+    }
+};
+
+Engine::Engine() : p_(new Impl) {}
+Engine::~Engine() {
+    if (!p_) return;
+    for (auto& gp : p_->g) {
+        cudaSetDevice(gp.dev);
+        for (void* a : gp.allocs) cudaFree(a);
+        if (gp.st) cudaStreamDestroy(gp.st);
+    }
+}
+const ModelCfg& Engine::cfg() const { return p_->c; }
+int Engine::ctx() const { return p_->o.ctx; }
+int Engine::chunk() const { return p_->o.chunk; }
+double Engine::last_ms() const { return p_->last_ms; }
+int Engine::device() const { return p_->g.empty() ? 0 : p_->g[0].dev; }
+int Engine::rollback_slack() const { return std::max(p_->o.chunk, 4096) - 0; }
+std::string Engine::describe() const { return p_->info; }
+void Engine::set_trace(std::vector<std::vector<float>>* t) { p_->trace = t; }
+bool Engine::forward(const float* emb, const int* ple_ids, int n, int pos0, float* logits, bool all, std::string& err) { return p_->fwd(emb, ple_ids, n, pos0, logits, all, err); }
+
+bool Engine::embed(const int* ids, int n, float* out, std::string& err) const {
+    const ModelCfg& c = p_->c;
+    const TensorInfo* t = p_->tok;
+    for (int i = 0; i < n; ++i) {
+        if (ids[i] < 0 || ids[i] >= c.n_vocab) { err = "token id " + std::to_string(ids[i]) + " is outside the vocabulary"; return false; }
+        float* row = out + static_cast<size_t>(i) * c.n_embd;
+        dequant_row(t->type, t->data + static_cast<size_t>(ids[i]) * t->row_bytes(), static_cast<uint64_t>(c.n_embd), row);
+        if (c.arch == Arch::Gemma4) { for (int j = 0; j < c.n_embd; ++j) row[j] *= c.embed_scale; }
+        else if (c.embed_norm) {
+            double ss = 0;
+            for (int j = 0; j < c.n_embd; ++j) ss += static_cast<double>(row[j]) * row[j];
+            const float r = 1.f / std::sqrt(static_cast<float>(ss / c.n_embd) + c.eps);
+            for (int j = 0; j < c.n_embd; ++j) row[j] *= r;
+        }
+    }
+    return true;
+}
+
+std::unique_ptr<Engine> Engine::create(const std::string& path, const Options& o, std::string& err) {
+    std::unique_ptr<Engine> e(new Engine());
+    Impl& p = *e->p_;
+    p.o = o;
+    p.f = GgufFile::open(path, err);
+    if (!p.f) return nullptr;
+    if (!read_config(*p.f, p.c, err)) return nullptr;
+    p.tok = p.f->tensor("token_embd.weight");
+    if (p.c.ple_dim) {
+        p.ple_tab = p.f->tensor("per_layer_token_embd.weight");
+        if (!p.ple_tab) { err = "per_layer_token_embd.weight missing"; return nullptr; }
+        if (const TensorInfo* rf = p.f->tensor("rope_freqs.weight")) {
+            p.rope_factors.resize(rf->elements());
+            dequant_row(rf->type, rf->data, rf->elements(), p.rope_factors.data());
+        }
+    }
+    if (!p.plan(err)) return nullptr;
+    for (auto& gp : p.g) {
+        if (!p.load_gpu(gp, err)) return nullptr;
+        char b[160];
+        snprintf(b, sizeof b, "%sgpu%d:layers_%d-%d", p.info.empty() ? "" : ",", gp.dev, gp.l0, gp.l1 - 1);
+        p.info += b;
+    }
+    return e;
+}
+
+}  // namespace strata::gemma
