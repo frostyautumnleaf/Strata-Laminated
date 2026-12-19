@@ -77,6 +77,7 @@ int main(int argc, char** argv) {
         const auto t0 = std::chrono::steady_clock::now();
         if (!v->build_prompt({1}, {image_test}, 1, -1, -1, pr, err)) { fprintf(stderr, "strata-gemma: %s\n", err.c_str()); return 1; }
         fprintf(stderr, "picture: %zu rows in %.0f ms\n", pr.ids.size(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        if (!v->wait_all(err)) { fprintf(stderr, "strata-gemma: %s\n", err.c_str()); return 1; }
         std::vector<float> row(static_cast<size_t>(v->n_embd()));
         FILE* fo = fopen(logits_out.c_str(), "wb");
         for (size_t r = 0; r < pr.ids.size(); ++r) { v->copy_row(static_cast<int>(r), row.data()); fwrite(row.data(), 4, row.size(), fo); }

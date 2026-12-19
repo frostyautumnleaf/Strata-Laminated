@@ -21,6 +21,10 @@ public:
     ~VisionEncoder();
     // decode the files, encode them, expand the placeholders of `ids`; the rows stay in this object until the next call
     bool build_prompt(const std::vector<int>& ids, const std::vector<std::string>& files, int image_token, int begin_token, int end_token, PromptRows& out, std::string& err);
+    // build_prompt returns as soon as the pictures are decoded and their sizes are known; the cards go on encoding them while the caller reads the prompt.
+    // wait_row blocks until the picture that owns `row` is encoded (false: encoding failed, err says why); wait_all until every picture is
+    bool wait_row(int row, std::string& err);
+    bool wait_all(std::string& err);
     void copy_row(int row, float* dst) const;
     // test hook: the features of an RGB picture (already a multiple of 48 on both sides), tokens x n_embd
     bool encode_rgb(const uint8_t* rgb, int w, int h, std::vector<float>& out, std::string& err);

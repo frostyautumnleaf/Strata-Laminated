@@ -6,6 +6,8 @@
 #include <cublas_v2.h>
 
 #include <algorithm>
+#include <mutex>
+#include <condition_variable>
 #include <thread>
 #include <atomic>
 #include <future>
@@ -167,6 +169,15 @@ struct VisionEncoder::Impl {
     int table = 0;
     float* freqs = nullptr;
     std::vector<float> rows;           // encoded rows of the current prompt, row-major n_embd(LM) each
+    // the pictures of the current prompt are encoded by worker threads while the prompt is being read
+    std::vector<std::thread> workers;
+    std::mutex mu;
+    std::condition_variable cv;
+    std::vector<char> pic_done;        // per picture
+    std::vector<int> row_pic;          // per row: its picture
+    std::string werr;                  // first encoding error
+    bool wfail = false;
+    void join_workers() { for (auto& t : workers) if (t.joinable()) t.join(); workers.clear(); }
     cudaStream_t st = nullptr;
 
     bool up(const TensorInfo* t, W& w, std::string& err) {
@@ -434,6 +445,7 @@ struct VisionEncoder::Impl {
 
 VisionEncoder::VisionEncoder() : p_(new Impl) {}
 VisionEncoder::~VisionEncoder() {
+    if (p_) p_->join_workers();
     if (p_) p_->release();
     for (auto& e : extra_) e->release();
 }
@@ -458,15 +470,31 @@ std::unique_ptr<VisionEncoder> VisionEncoder::create(const std::string& mmproj, 
     return v;
 }
 bool VisionEncoder::encode_rgb(const uint8_t* rgb, int w, int h, std::vector<float>& out, std::string& err) { return p_->encode(rgb, w, h, out, err); }
+bool VisionEncoder::wait_row(int row, std::string& err) {
+    Impl& s = *p_;
+    std::unique_lock<std::mutex> lk(s.mu);
+    const int k = row >= 0 && static_cast<size_t>(row) < s.row_pic.size() ? s.row_pic[row] : -1;
+    if (k < 0) { err = "no such picture row"; return false; }
+    s.cv.wait(lk, [&] { return s.pic_done[k] || s.wfail; });
+    if (s.wfail) { err = s.werr; return false; }
+    return true;
+}
+bool VisionEncoder::wait_all(std::string& err) {
+    Impl& s = *p_;
+    std::unique_lock<std::mutex> lk(s.mu);
+    s.cv.wait(lk, [&] { return s.wfail || std::all_of(s.pic_done.begin(), s.pic_done.end(), [](char c) { return c != 0; }); });
+    if (s.wfail) { err = s.werr; return false; }
+    return true;
+}
 void VisionEncoder::copy_row(int row, float* dst) const { std::memcpy(dst, &p_->rows[static_cast<size_t>(row) * p_->out_dim], static_cast<size_t>(p_->out_dim) * 4); }
 
 bool VisionEncoder::build_prompt(const std::vector<int>& ids, const std::vector<std::string>& files, int image_token, int begin_token, int end_token, PromptRows& out, std::string& err) {
     Impl& s = *p_;
-    s.rows.clear();
+    s.join_workers();   // the pictures of the last prompt, if their encoding was still going
     out.ids.clear(); out.counts.clear(); out.row_of.clear();
     const size_t pads = static_cast<size_t>(std::count(ids.begin(), ids.end(), image_token));
     if (pads > files.size()) { err = "more image placeholders than files"; return false; }
-    // decoding and resizing run on the CPU, one thread per picture; the cards (this one and the helpers) take the pictures in order as they are ready
+    // decoding and resizing run on the CPU, one thread per picture
     struct Prep { std::vector<uint8_t> small; int tw = 0, th = 0; std::string err; bool ok = false; double ms = 0; };
     std::vector<std::shared_future<Prep>> preps;
     preps.reserve(pads);
@@ -487,42 +515,70 @@ bool VisionEncoder::build_prompt(const std::vector<int>& ids, const std::vector<
             return r;
         }).share());
     }
-    static const bool trace = std::getenv("GEMMA_TRACE") != nullptr;
-    std::vector<std::vector<float>> feats(pads);
-    std::vector<std::string> errs(pads);
-    std::atomic<size_t> cursor{0};
-    std::atomic<bool> failed{false};
-    std::vector<Impl*> cards{p_.get()};
-    for (auto& e : extra_) cards.push_back(e.get());
-    auto work = [&](Impl* card, int slot) {
-        for (;;) {
-            const size_t k = cursor.fetch_add(1);
-            if (k >= pads || failed.load()) return;
-            const Prep& pr = preps[k].get();
-            if (!pr.ok) { errs[k] = pr.err; failed = true; return; }
-            const auto t0 = std::chrono::steady_clock::now();
-            if (!card->encode(pr.small.data(), pr.tw, pr.th, feats[k], errs[k])) { failed = true; return; }
-            if (trace) fprintf(stderr, "[vision] picture %zu on card %d: %dx%d, decode+resize %.0f ms (own thread), encode %.0f ms\n", k + 1, card->device, pr.tw, pr.th, pr.ms,
-                               std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
-        }
-        (void)slot;
-    };
-    std::vector<std::thread> ts;
-    for (size_t c = 1; c < cards.size(); ++c) ts.emplace_back(work, cards[c], static_cast<int>(c));
-    work(cards[0], 0);
-    for (auto& t : ts) t.join();
-    for (auto& f : preps) f.wait();
-    if (failed) { for (const auto& e : errs) if (!e.empty()) { err = e; return false; } err = "picture encoding failed"; return false; }
-    size_t next = 0;
+    // the size of every picture gives its number of rows, so the prompt can be laid out before any of them is encoded
+    std::vector<int> counts(pads);
+    for (size_t k = 0; k < pads; ++k) {
+        const Prep& pr = preps[k].get();
+        if (!pr.ok) { err = pr.err; for (auto& f : preps) f.wait(); return false; }
+        counts[k] = (pr.tw / s.patch / s.merge) * (pr.th / s.patch / s.merge);
+    }
+    size_t total = 0;
+    for (const int c : counts) total += static_cast<size_t>(c);
+    {
+        std::lock_guard<std::mutex> lk(s.mu);
+        s.rows.assign(total * static_cast<size_t>(s.out_dim), 0.f);
+        s.pic_done.assign(pads, 0);
+        s.row_pic.assign(total, -1);
+        s.wfail = false;
+        s.werr.clear();
+    }
+    size_t next = 0, base = 0;
     for (size_t i = 0; i < ids.size(); ++i) {
         if (ids[i] != image_token) { out.ids.push_back(ids[i]); out.row_of.push_back(-1); continue; }
-        const std::vector<float>& feat = feats[next++];
-        const int n = static_cast<int>(feat.size() / s.out_dim), base = static_cast<int>(s.rows.size() / s.out_dim);
-        s.rows.insert(s.rows.end(), feat.begin(), feat.end());
+        const int n = counts[next];
         if (begin_token >= 0) { out.ids.push_back(begin_token); out.row_of.push_back(-1); }
-        for (int r = 0; r < n; ++r) { out.ids.push_back(image_token); out.row_of.push_back(base + r); }
+        for (int r = 0; r < n; ++r) { out.ids.push_back(image_token); out.row_of.push_back(static_cast<int>(base) + r); s.row_pic[base + r] = static_cast<int>(next); }
         if (end_token >= 0) { out.ids.push_back(end_token); out.row_of.push_back(-1); }
         out.counts.push_back(n);
+        base += static_cast<size_t>(n);
+        ++next;
+    }
+    std::vector<size_t> row0(pads);
+    { size_t b = 0; for (size_t k = 0; k < pads; ++k) { row0[k] = b; b += static_cast<size_t>(counts[k]); } }
+    // the cards encode the pictures in order, each taking the next one when it is free: the helper cards if there are any (the card that reads the prompt
+    // keeps its time for that), else this card
+    static const bool trace = std::getenv("GEMMA_TRACE") != nullptr;
+    std::vector<Impl*> cards;
+    for (auto& e : extra_) cards.push_back(e.get());
+    if (cards.empty()) cards.push_back(p_.get());
+    auto cursor = std::make_shared<std::atomic<size_t>>(0);
+    auto shared_preps = std::make_shared<std::vector<std::shared_future<Prep>>>(preps);
+    auto shared_counts = std::make_shared<std::vector<int>>(counts);
+    auto shared_row0 = std::make_shared<std::vector<size_t>>(row0);
+    for (Impl* card : cards) {
+        s.workers.emplace_back([&s, card, cursor, shared_preps, shared_counts, shared_row0, pads]() {
+            for (;;) {
+                const size_t k = cursor->fetch_add(1);
+                if (k >= pads) return;
+                {
+                    std::lock_guard<std::mutex> lk(s.mu);
+                    if (s.wfail) return;
+                }
+                const Prep& pr = (*shared_preps)[k].get();
+                std::vector<float> feat;
+                std::string e;
+                const auto t0 = std::chrono::steady_clock::now();
+                const bool ok = card->encode(pr.small.data(), pr.tw, pr.th, feat, e);
+                if (ok && static_cast<int>(feat.size() / s.out_dim) != (*shared_counts)[k]) { e = "the picture tower returned an unexpected number of rows"; }
+                std::lock_guard<std::mutex> lk(s.mu);
+                if (!ok || !e.empty()) { if (!s.wfail) { s.wfail = true; s.werr = e; } s.cv.notify_all(); return; }
+                std::memcpy(&s.rows[(*shared_row0)[k] * s.out_dim], feat.data(), feat.size() * sizeof(float));
+                s.pic_done[k] = 1;
+                if (trace) fprintf(stderr, "[vision] picture %zu on card %d: %dx%d, decode+resize %.0f ms (own thread), encode %.0f ms\n", k + 1, card->device, pr.tw, pr.th, pr.ms,
+                                   std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+                s.cv.notify_all();
+            }
+        });
     }
     return true;
 }

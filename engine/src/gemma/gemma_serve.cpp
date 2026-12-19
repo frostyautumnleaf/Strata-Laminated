@@ -219,7 +219,7 @@ int run_serve(Engine& E, const std::string& model, const ServeOpts& so) {
             const double tp = now_s();
             if (!vis->build_prompt(q.ids, q.images, so.image_token, so.image_begin, so.image_end, pr, ierr)) { proto("ERR image: %s", ierr.c_str()); continue; }
             for (size_t i = 0; i < pr.counts.size(); ++i) proto("IMG %zu %d", i + 1, pr.counts[i]);
-            fprintf(stderr, "[vision] %zu picture(s) encoded in %.2f s\n", pr.counts.size(), now_s() - tp);
+            fprintf(stderr, "[vision] %zu picture(s) laid out in %.2f s (encoding goes on while the prompt is read)\n", pr.counts.size(), now_s() - tp);
             t_req_pic = now_s() - tp;
             q.ids = pr.ids;
         }
@@ -246,6 +246,7 @@ int run_serve(Engine& E, const std::string& model, const ServeOpts& so) {
         const double t0 = now_s();
         int done = start;
         bool cancelled = false;
+        bool pic_failed = false;
         std::vector<int> ple;
         while (done < T0) {
             const int n = std::min(chunk, T0 - done);
@@ -257,8 +258,14 @@ int run_serve(Engine& E, const std::string& model, const ServeOpts& so) {
             for (int i = 0; i < n; ++i) {
                 const int id = q.ids[done + i];
                 ple[i] = id;
-                if (has_images && pr.row_of[done + i] >= 0) { vis->copy_row(pr.row_of[done + i], emb.data() + static_cast<size_t>(i) * c.n_embd); ple[i] = 0; }
+                if (has_images && pr.row_of[done + i] >= 0) {
+                    std::string werr;
+                    if (!vis->wait_row(pr.row_of[done + i], werr)) { proto("ERR image: %s", werr.c_str()); tok.clear(); pic_failed = true; break; }
+                    vis->copy_row(pr.row_of[done + i], emb.data() + static_cast<size_t>(i) * c.n_embd);
+                    ple[i] = 0;
+                }
             }
+            if (pic_failed) break;
             if (!E.forward_h(emb.data(), ple.data(), n, done, last ? lg.data() : nullptr, false, last && E.has_mtp() ? hrow.data() : nullptr, err)) { proto("ERR forward: %s", err.c_str()); return 1; }
             for (int i = 0; i < n; ++i) tok.push_back(has_images && pr.row_of[done + i] >= 0 ? -2 - pr.row_of[done + i] : q.ids[done + i]);
             done += n;
@@ -266,6 +273,7 @@ int run_serve(Engine& E, const std::string& model, const ServeOpts& so) {
             proto("PP %d %d %.0f %.1f", done, T0, ms, (done - start) / std::max(1e-9, ms / 1000.0));
             if (!last && in.stop.load()) { cancelled = true; break; }
         }
+        if (pic_failed) continue;
         const double prompt_ms = (now_s() - t0) * 1000.0;
         if (cancelled) {
             tok.clear();
