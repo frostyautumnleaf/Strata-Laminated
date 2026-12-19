@@ -197,11 +197,68 @@ __global__ void k_rowscale(float* __restrict__ o, const float* __restrict__ inv,
     for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < total; i += static_cast<size_t>(gridDim.x) * blockDim.x) o[i] = fminf(fmaxf(o[i] * inv[i / N], omin), omax);
 }
 
+// ---- prompt attention
+// q fp32 [n][heads][hd] -> half, laid out [kvh][nblocks][G][Bq][hd] so that the G query heads of a key/value head and one block of queries are one dense matrix
+__global__ void k_att_q16(const float* __restrict__ q, __half* __restrict__ q16, int n, int heads, int G, int hd, int Bq, int nblocks) {
+    const size_t total = static_cast<size_t>(n) * heads * hd;
+    for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < total; i += static_cast<size_t>(gridDim.x) * blockDim.x) {
+        const int d = static_cast<int>(i % hd);
+        const size_t th = i / hd;
+        const int h = static_cast<int>(th % heads), t = static_cast<int>(th / heads);
+        const int g = h / G, gi = h % G, b = t / Bq, tl = t % Bq;
+        q16[((((static_cast<size_t>(g) * nblocks + b) * G + gi) * Bq + tl) * hd) + d] = __float2half(q[i]);
+    }
+}
+// one row of scores per (key/value head, query head of the group, query of the block): P = exp(s * scale - max) over the keys the query may see (0 elsewhere), rs = their sum
+__global__ void k_att_softmax(const float* __restrict__ S, __half* __restrict__ P, float* __restrict__ rs, int nk, int nkp, int Bq, int Gq_rows, int pfirst, int klo, int window) {
+    const size_t row = blockIdx.x;
+    const int tl = static_cast<int>(row % Bq);
+    const int p = pfirst + tl;                                   // position of this query
+    const int lo = window > 0 ? max(klo, p - window + 1) : klo;  // first visible key position
+    const int hi = min(p, klo + nk - 1);                         // last visible key position
+    const float* sr = S + row * nkp;
+    __half* pr = P + row * nkp;
+    float m = -INFINITY;
+    for (int j = threadIdx.x; j < nk; j += blockDim.x) { const int a = klo + j; if (a >= lo && a <= hi) m = fmaxf(m, sr[j]); }
+    __shared__ float red[32];
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = m;
+    __syncthreads();
+    float M = -INFINITY;
+    for (int i = 0; i < static_cast<int>(blockDim.x) / 32; ++i) M = fmaxf(M, red[i]);
+    __syncthreads();
+    float sum = 0.f;
+    for (int j = threadIdx.x; j < nkp; j += blockDim.x) {
+        float e = 0.f;
+        if (j < nk) { const int a = klo + j; if (a >= lo && a <= hi) e = __expf(sr[j] - M); }
+        sum += e;
+        pr[j] = __float2half(e);
+    }
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = sum;
+    __syncthreads();
+    if (threadIdx.x == 0) { float t = 0.f; for (int i = 0; i < static_cast<int>(blockDim.x) / 32; ++i) t += red[i]; rs[row] = t; }
+    (void)Gq_rows;
+}
+// O [kvh][G*Bq][hd] (unnormalised) -> out [n][heads][hd], divided by the row sums
+__global__ void k_att_out(const float* __restrict__ O, const float* __restrict__ rs, float* __restrict__ out, int n, int heads, int G, int hd, int Bq, int b) {
+    const int tl = blockIdx.x, h = blockIdx.y;
+    const int t = b * Bq + tl;
+    if (t >= n) return;
+    const int g = h / G, gi = h % G;
+    const size_t row = (static_cast<size_t>(g) * G + gi) * Bq + tl;   // within the [kvh][G][Bq] rows of this block
+    const float r = 1.f / fmaxf(rs[row], 1e-30f);
+    const float* o = O + row * hd;
+    float* d = out + (static_cast<size_t>(t) * heads + h) * hd;
+    for (int i = threadIdx.x; i < hd; i += blockDim.x) d[i] = o[i] * r;
+}
+
 struct Ctx {
     cublasHandle_t h = nullptr;
     __half* w = nullptr; size_t wcap = 0;
     __half* x = nullptr; size_t xcap = 0;
     float* inv = nullptr; size_t icap = 0;
+    char* att = nullptr; size_t attcap = 0;   // prompt attention scratch
 };
 
 std::mutex g_mu;
@@ -328,6 +385,67 @@ bool launch_lora_gemm(const float* A, const float* B, int r, float scale, const 
     const float one = 1.f, zero = 0.f;
     if (cublasGemmEx(c->h, CUBLAS_OP_T, CUBLAS_OP_N, r, n, K, &one, A, CUDA_R_32F, K, x, CUDA_R_32F, K, &zero, t, CUDA_R_32F, r, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) return false;
     return cublasGemmEx(c->h, CUBLAS_OP_T, CUBLAS_OP_N, N, n, r, &scale, B, CUDA_R_32F, r, t, CUDA_R_32F, r, &one, y, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS;
+}
+
+
+bool launch_attention_tc(const float* q, const __half* kc, const __half* vc, float* out, int n, int heads, int kvh, int hd, int cap, int window, float scale, int pos0, cudaStream_t s) {
+    static const bool off = std::getenv("GEMMA_ATT_OLD") != nullptr;
+    if (off || n < GEMM_MIN_COLS || kvh <= 0 || heads % kvh || hd % 8 || hd > 512) return false;
+    Ctx* c = ctx_for(s);
+    if (!c) return false;
+    const int G = heads / kvh;
+    // block of queries: the score matrices of one block stay under a fixed budget
+    const size_t budget = size_t(32) << 20;   // score elements (fp32 scores + half probabilities)
+    int Bq = std::min(n, 512);
+    auto nk_max = [&](int bq) { return window > 0 ? static_cast<size_t>(window) + bq : static_cast<size_t>(pos0) + n; };
+    while (Bq > 32 && static_cast<size_t>(heads) * Bq * ((nk_max(Bq) + 7) & ~size_t(7)) > budget) Bq /= 2;
+    const int nblocks = (n + Bq - 1) / Bq;
+    const size_t nkp_max = (nk_max(Bq) + 7) & ~size_t(7);
+    const size_t rows = static_cast<size_t>(G) * Bq;                                   // rows of one key/value head and block
+    const size_t q16n = static_cast<size_t>(kvh) * nblocks * rows * hd;
+    const size_t selems = static_cast<size_t>(kvh) * rows * nkp_max;
+    const size_t need = q16n * 2 + selems * 4 + selems * 2 + static_cast<size_t>(kvh) * rows * 4 + static_cast<size_t>(kvh) * rows * hd * 4 + 64;
+    if (need > c->attcap) {
+        if (c->att) cudaFree(c->att);
+        c->att = nullptr; c->attcap = 0;
+        if (cudaMalloc(&c->att, need) != cudaSuccess) { cudaGetLastError(); return false; }
+        c->attcap = need;
+    }
+    char* b0 = c->att;
+    __half* q16 = reinterpret_cast<__half*>(b0);
+    float* S = reinterpret_cast<float*>(b0 + q16n * 2);
+    __half* P = reinterpret_cast<__half*>(b0 + q16n * 2 + selems * 4);
+    float* rs = reinterpret_cast<float*>(b0 + q16n * 2 + selems * 4 + selems * 2);
+    float* O = rs + static_cast<size_t>(kvh) * rows;
+    cudaMemsetAsync(q16, 0, q16n * 2, s);
+    k_att_q16<<<static_cast<int>(std::min<size_t>((static_cast<size_t>(n) * heads * hd + 255) / 256, 8192)), 256, 0, s>>>(q, q16, n, heads, G, hd, Bq, nblocks);
+    const float zero = 0.f, one = 1.f;
+    for (int b = 0; b < nblocks; ++b) {
+        const int q0 = b * Bq;
+        const int pfirst = pos0 + q0, plast = pos0 + std::min(n, q0 + Bq) - 1;
+        const int khi = plast + 1;
+        const int klo = window > 0 ? std::max(0, pfirst - window + 1) : 0;
+        const int nk = khi - klo, nkp = (nk + 7) & ~7;
+        // the keys sit in slots position % cap: one run, or two when they wrap around the end of the cache
+        const int slot0 = klo % cap;
+        const int l1 = std::min(nk, cap - slot0), l2 = nk - l1;
+        const __half* qb = q16 + static_cast<size_t>(b) * rows * hd;
+        const long long qstride = static_cast<long long>(nblocks) * rows * hd;
+        for (int seg = 0; seg < (l2 > 0 ? 2 : 1); ++seg) {
+            const int len = seg == 0 ? l1 : l2, sl = seg == 0 ? slot0 : 0, col = seg == 0 ? 0 : l1;
+            if (cublasGemmStridedBatchedEx(c->h, CUBLAS_OP_T, CUBLAS_OP_N, len, static_cast<int>(rows), hd, &scale, kc + static_cast<size_t>(sl) * hd, CUDA_R_16F, hd, static_cast<long long>(cap) * hd, qb, CUDA_R_16F, hd,
+                                           qstride, &zero, S + col, CUDA_R_32F, nkp, static_cast<long long>(rows) * nkp, kvh, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) return false;
+        }
+        k_att_softmax<<<static_cast<unsigned>(kvh * rows), 256, 0, s>>>(S, P, rs, nk, nkp, Bq, static_cast<int>(rows), pfirst, klo, window);
+        for (int seg = 0; seg < (l2 > 0 ? 2 : 1); ++seg) {
+            const int len = seg == 0 ? l1 : l2, sl = seg == 0 ? slot0 : 0, col = seg == 0 ? 0 : l1;
+            const float beta = seg == 0 ? 0.f : 1.f;
+            if (cublasGemmStridedBatchedEx(c->h, CUBLAS_OP_N, CUBLAS_OP_N, hd, static_cast<int>(rows), len, &one, vc + static_cast<size_t>(sl) * hd, CUDA_R_16F, hd, static_cast<long long>(cap) * hd, P + col, CUDA_R_16F,
+                                           nkp, static_cast<long long>(rows) * nkp, &beta, O, CUDA_R_32F, hd, static_cast<long long>(rows) * hd, kvh, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) return false;
+        }
+        k_att_out<<<dim3(Bq, heads), 128, 0, s>>>(O, rs, out, n, heads, G, hd, Bq, b);
+    }
+    return true;
 }
 
 }  // namespace strata::gemma

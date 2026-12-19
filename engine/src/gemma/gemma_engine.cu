@@ -591,7 +591,8 @@ struct Engine::Impl {
             const int keys = c.swa[il] ? std::min(c.window, pos0 + n) : pos0 + n;
             int nsplit = std::max(1, std::min(32, (keys + 127) / 128));
             nsplit = std::max(1, std::min(nsplit, 512 / n));
-            launch_attention(gp.q, kv.k, kv.v, gp.att, gp.part, n, H, KVH, hd, kv.cap, c.swa[il] ? c.window : 0, c.attn_scale, gp.pos, nsplit, s);
+            if (!(big && launch_attention_tc(gp.q, kv.k, kv.v, gp.att, n, H, KVH, hd, kv.cap, c.swa[il] ? c.window : 0, c.attn_scale, pos0, s)))
+                launch_attention(gp.q, kv.k, kv.v, gp.att, gp.part, n, H, KVH, hd, kv.cap, c.swa[il] ? c.window : 0, c.attn_scale, gp.pos, nsplit, s);
             pm(s, "attention");
             dbg(gp, "attn", gp.att, size_t(n) * QD, il);
             if (c.attn_gate) launch_sigmoid_mul(gp.att, gp.gate, static_cast<size_t>(n) * QD, s);
