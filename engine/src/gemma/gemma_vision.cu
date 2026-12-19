@@ -175,6 +175,7 @@ struct VisionEncoder::Impl {
     std::condition_variable cv;
     std::vector<char> pic_done;        // per picture
     std::vector<int> row_pic;          // per row: its picture
+    double avg_ms = 0;                 // how long this card takes for a picture (last measure); 0: not known yet
     std::string werr;                  // first encoding error
     bool wfail = false;
     void join_workers() { for (auto& t : workers) if (t.joinable()) t.join(); workers.clear(); }
@@ -551,15 +552,32 @@ bool VisionEncoder::build_prompt(const std::vector<int>& ids, const std::vector<
     std::vector<Impl*> cards;
     for (auto& e : extra_) cards.push_back(e.get());
     if (cards.empty()) cards.push_back(p_.get());
-    auto cursor = std::make_shared<std::atomic<size_t>>(0);
+    // a card takes the next picture unless another card would finish it sooner (a card that is clocked down or busy is left out of the rest)
+    struct Sched { std::mutex m; size_t next = 0; std::vector<double> busy_until; std::vector<char> alive; };
+    auto sched = std::make_shared<Sched>();
+    sched->busy_until.assign(cards.size(), 0.0);
+    sched->alive.assign(cards.size(), 1);
     auto shared_preps = std::make_shared<std::vector<std::shared_future<Prep>>>(preps);
     auto shared_counts = std::make_shared<std::vector<int>>(counts);
     auto shared_row0 = std::make_shared<std::vector<size_t>>(row0);
-    for (Impl* card : cards) {
-        s.workers.emplace_back([&s, card, cursor, shared_preps, shared_counts, shared_row0, pads]() {
+    auto now_ms = [] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
+    for (size_t ci = 0; ci < cards.size(); ++ci) {
+        Impl* card = cards[ci];
+        s.workers.emplace_back([&s, card, ci, cards, sched, shared_preps, shared_counts, shared_row0, pads, now_ms]() {
             for (;;) {
-                const size_t k = cursor->fetch_add(1);
-                if (k >= pads) return;
+                size_t k;
+                {
+                    std::lock_guard<std::mutex> lk(sched->m);
+                    if (sched->next >= pads) return;
+                    const double now = now_ms();
+                    if (card->avg_ms > 0) {
+                        const double mine = std::max(now, sched->busy_until[ci]) + card->avg_ms;
+                        for (size_t o = 0; o < cards.size(); ++o)
+                            if (o != ci && sched->alive[o] && cards[o]->avg_ms > 0 && std::max(now, sched->busy_until[o]) + cards[o]->avg_ms + 20.0 < mine) { sched->alive[ci] = 0; return; }   // another card is done with it sooner
+                    }
+                    k = sched->next++;
+                    sched->busy_until[ci] = now + card->avg_ms;
+                }
                 {
                     std::lock_guard<std::mutex> lk(s.mu);
                     if (s.wfail) return;
@@ -569,13 +587,14 @@ bool VisionEncoder::build_prompt(const std::vector<int>& ids, const std::vector<
                 std::string e;
                 const auto t0 = std::chrono::steady_clock::now();
                 const bool ok = card->encode(pr.small.data(), pr.tw, pr.th, feat, e);
+                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                { std::lock_guard<std::mutex> lk(sched->m); card->avg_ms = ms; sched->busy_until[ci] = now_ms(); }
                 if (ok && static_cast<int>(feat.size() / s.out_dim) != (*shared_counts)[k]) { e = "the picture tower returned an unexpected number of rows"; }
                 std::lock_guard<std::mutex> lk(s.mu);
                 if (!ok || !e.empty()) { if (!s.wfail) { s.wfail = true; s.werr = e; } s.cv.notify_all(); return; }
                 std::memcpy(&s.rows[(*shared_row0)[k] * s.out_dim], feat.data(), feat.size() * sizeof(float));
                 s.pic_done[k] = 1;
-                if (trace) fprintf(stderr, "[vision] picture %zu on card %d: %dx%d, decode+resize %.0f ms (own thread), encode %.0f ms\n", k + 1, card->device, pr.tw, pr.th, pr.ms,
-                                   std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+                if (trace) fprintf(stderr, "[vision] picture %zu on card %d: %dx%d, decode+resize %.0f ms (own thread), encode %.0f ms\n", k + 1, card->device, pr.tw, pr.th, pr.ms, ms);
                 s.cv.notify_all();
             }
         });

@@ -247,9 +247,13 @@ int run_serve(Engine& E, const std::string& model, const ServeOpts& so) {
         int done = start;
         bool cancelled = false;
         bool pic_failed = false;
+        int first_pic = T0;
+        if (has_images) for (int i = 0; i < T0; ++i) if (pr.row_of[i] >= 0) { first_pic = i; break; }
         std::vector<int> ple;
         while (done < T0) {
-            const int n = std::min(chunk, T0 - done);
+            int n = std::min(chunk, T0 - done);
+            // the text before the first picture is read as a chunk of its own, while the cards are still encoding the pictures
+            if (has_images && done < first_pic && done + n > first_pic) n = first_pic - done;
             const bool last = done + n >= T0;
             emb.resize(static_cast<size_t>(n) * c.n_embd);
             ple.assign(static_cast<size_t>(n), 0);
