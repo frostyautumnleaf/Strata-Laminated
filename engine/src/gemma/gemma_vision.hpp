@@ -16,7 +16,8 @@ struct PromptRows {
 
 class VisionEncoder {
 public:
-    static std::unique_ptr<VisionEncoder> create(const std::string& mmproj, int device, int min_tokens, int max_tokens, std::string& err);
+    // helpers: more cards that each hold a copy of the tower; the pictures of a prompt are encoded on all of them at once
+    static std::unique_ptr<VisionEncoder> create(const std::string& mmproj, int device, int min_tokens, int max_tokens, const std::vector<int>& helpers, std::string& err);
     ~VisionEncoder();
     // decode the files, encode them, expand the placeholders of `ids`; the rows stay in this object until the next call
     bool build_prompt(const std::vector<int>& ids, const std::vector<std::string>& files, int image_token, int begin_token, int end_token, PromptRows& out, std::string& err);
@@ -28,6 +29,7 @@ private:
     VisionEncoder();
     struct Impl;
     std::unique_ptr<Impl> p_;
+    std::vector<std::unique_ptr<Impl>> extra_;   // the towers on the helper cards
 };
 
 }  // namespace strata::gemma

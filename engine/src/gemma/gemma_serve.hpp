@@ -17,6 +17,7 @@ namespace strata::gemma {
 struct ServeOpts {
     std::vector<int> eos;            // ids that end a reply (the dialect's end-of-turn ids)
     std::string mmproj;              // the multimodal projector GGUF (pictures), empty: text only
+    std::vector<int> vision_gpus;     // more cards that encode pictures in parallel (each holds a copy of the picture tower)
     int image_min_tokens = 0, image_max_tokens = 1120;
     int image_token = 258880, image_begin = 255999, image_end = 258882;   // Gemma 4: <|image|>, <|image>, <image|>
     float mtp_min_p = 0.f;           // MTP: a drafted token whose probability (by the drafter) is below this ends the round's drafting

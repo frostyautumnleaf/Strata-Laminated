@@ -6,6 +6,9 @@
 #include <cublas_v2.h>
 
 #include <algorithm>
+#include <thread>
+#include <atomic>
+#include <future>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -81,7 +84,6 @@ float cubic(float x) {   // Catmull-Rom
     if (x < 2.f) return -0.5f * x * x * x + 2.5f * x * x - 4.f * x + 2.f;
     return 0.f;
 }
-// separable bicubic resize with the filter widened when shrinking
 // attention on the tensor cores: q/k/v fp32 [N][E] -> fp16
 __global__ void k_to_half3(const float* a, const float* b, const float* c, __half* ha, __half* hb, __half* hc, size_t n) {
     for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += static_cast<size_t>(gridDim.x) * blockDim.x) {
@@ -117,6 +119,7 @@ __global__ void k_div_rows(float* o, const float* rs, int bq, int heads, int hd,
     for (int d = threadIdx.x; d < hd; d += blockDim.x) p[d] *= r;
 }
 
+// separable bicubic resize with the filter widened when shrinking
 void resize_rgb(const std::vector<uint8_t>& src, int sw, int sh, std::vector<uint8_t>& dst, int dw, int dh) {
     auto axis = [](int in, int out, std::vector<std::vector<std::pair<int, float>>>& taps) {
         taps.assign(static_cast<size_t>(out), {});
@@ -278,6 +281,15 @@ struct VisionEncoder::Impl {
         return true;
     }
 
+    void release() {
+        cudaSetDevice(device);
+        for (void* a : allocs) cudaFree(a);
+        allocs.clear();
+        if (tc_buf) cudaFree(tc_buf);
+        tc_buf = nullptr;
+        if (st) cudaStreamDestroy(st);
+        st = nullptr;
+    }
     // scratch of the tensor-core attention, kept between pictures
     void* tc_buf = nullptr; size_t tc_cap = 0;
     // bidirectional attention of one picture (no mask, scale 1) with batched half-precision products and a fp32 softmax; false: use the scalar kernel
@@ -399,6 +411,15 @@ struct VisionEncoder::Impl {
 
     bool decode(const std::string& path, std::vector<uint8_t>& rgb, int& w, int& h, std::string& err) {
         int n = 0;
+        bool jpeg = false;
+        if (FILE* fm = std::fopen(path.c_str(), "rb")) { unsigned char m[3] = {0, 0, 0}; jpeg = std::fread(m, 1, 3, fm) == 3 && m[0] == 0xFF && m[1] == 0xD8 && m[2] == 0xFF; std::fclose(fm); }
+        if (jpeg) {   // a JPEG has no alpha channel: the decoder hands over RGB directly
+            uint8_t* d3 = stbi_load(path.c_str(), &w, &h, &n, 3);
+            if (!d3) { err = "cannot decode " + path; return false; }
+            rgb.assign(d3, d3 + static_cast<size_t>(w) * h * 3);
+            stbi_image_free(d3);
+            return true;
+        }
         uint8_t* d = stbi_load(path.c_str(), &w, &h, &n, 4);
         if (!d) { err = "cannot decode " + path; return false; }
         rgb.resize(static_cast<size_t>(w) * h * 3);
@@ -413,20 +434,27 @@ struct VisionEncoder::Impl {
 
 VisionEncoder::VisionEncoder() : p_(new Impl) {}
 VisionEncoder::~VisionEncoder() {
-    if (!p_) return;
-    cudaSetDevice(p_->device);
-    for (void* a : p_->allocs) cudaFree(a);
-    if (p_->tc_buf) cudaFree(p_->tc_buf);
-    if (p_->st) cudaStreamDestroy(p_->st);
+    if (p_) p_->release();
+    for (auto& e : extra_) e->release();
 }
 int VisionEncoder::n_embd() const { return p_->out_dim; }
 
-std::unique_ptr<VisionEncoder> VisionEncoder::create(const std::string& mmproj, int device, int min_tokens, int max_tokens, std::string& err) {
+std::unique_ptr<VisionEncoder> VisionEncoder::create(const std::string& mmproj, int device, int min_tokens, int max_tokens, const std::vector<int>& helpers, std::string& err) {
     std::unique_ptr<VisionEncoder> v(new VisionEncoder());
     v->p_->device = device;
     if (min_tokens > 0) v->p_->min_tokens = min_tokens;
     if (max_tokens > 0) v->p_->max_tokens = max_tokens;
     if (!v->p_->load(mmproj, err)) return nullptr;
+    for (const int d : helpers) {
+        if (d == device) continue;
+        auto h = std::make_unique<Impl>();
+        h->device = d;
+        if (min_tokens > 0) h->min_tokens = min_tokens;
+        if (max_tokens > 0) h->max_tokens = max_tokens;
+        std::string herr;
+        if (!h->load(mmproj, herr)) { fprintf(stderr, "[vision] card %d cannot hold the picture tower (%s); it is left out\n", d, herr.c_str()); h->release(); continue; }
+        v->extra_.push_back(std::move(h));
+    }
     return v;
 }
 bool VisionEncoder::encode_rgb(const uint8_t* rgb, int w, int h, std::vector<float>& out, std::string& err) { return p_->encode(rgb, w, h, out, err); }
@@ -436,19 +464,59 @@ bool VisionEncoder::build_prompt(const std::vector<int>& ids, const std::vector<
     Impl& s = *p_;
     s.rows.clear();
     out.ids.clear(); out.counts.clear(); out.row_of.clear();
+    const size_t pads = static_cast<size_t>(std::count(ids.begin(), ids.end(), image_token));
+    if (pads > files.size()) { err = "more image placeholders than files"; return false; }
+    // decoding and resizing run on the CPU, one thread per picture; the cards (this one and the helpers) take the pictures in order as they are ready
+    struct Prep { std::vector<uint8_t> small; int tw = 0, th = 0; std::string err; bool ok = false; double ms = 0; };
+    std::vector<std::shared_future<Prep>> preps;
+    preps.reserve(pads);
+    for (size_t k = 0; k < pads; ++k) {
+        const std::string path = files[k];
+        Impl* sp = &s;
+        preps.push_back(std::async(std::launch::async, [sp, path]() {
+            Prep r;
+            const auto t0 = std::chrono::steady_clock::now();
+            std::vector<uint8_t> rgb;
+            int w = 0, h = 0;
+            if (!sp->decode(path, rgb, w, h, r.err)) return r;
+            if (std::max(w, h) > 200 * std::min(w, h)) { r.err = "picture aspect ratio is too extreme"; return r; }
+            sp->target_size(w, h, r.tw, r.th);
+            if (r.tw != w || r.th != h) resize_rgb(rgb, w, h, r.small, r.tw, r.th); else r.small = std::move(rgb);
+            r.ok = true;
+            r.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            return r;
+        }).share());
+    }
+    static const bool trace = std::getenv("GEMMA_TRACE") != nullptr;
+    std::vector<std::vector<float>> feats(pads);
+    std::vector<std::string> errs(pads);
+    std::atomic<size_t> cursor{0};
+    std::atomic<bool> failed{false};
+    std::vector<Impl*> cards{p_.get()};
+    for (auto& e : extra_) cards.push_back(e.get());
+    auto work = [&](Impl* card, int slot) {
+        for (;;) {
+            const size_t k = cursor.fetch_add(1);
+            if (k >= pads || failed.load()) return;
+            const Prep& pr = preps[k].get();
+            if (!pr.ok) { errs[k] = pr.err; failed = true; return; }
+            const auto t0 = std::chrono::steady_clock::now();
+            if (!card->encode(pr.small.data(), pr.tw, pr.th, feats[k], errs[k])) { failed = true; return; }
+            if (trace) fprintf(stderr, "[vision] picture %zu on card %d: %dx%d, decode+resize %.0f ms (own thread), encode %.0f ms\n", k + 1, card->device, pr.tw, pr.th, pr.ms,
+                               std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        }
+        (void)slot;
+    };
+    std::vector<std::thread> ts;
+    for (size_t c = 1; c < cards.size(); ++c) ts.emplace_back(work, cards[c], static_cast<int>(c));
+    work(cards[0], 0);
+    for (auto& t : ts) t.join();
+    for (auto& f : preps) f.wait();
+    if (failed) { for (const auto& e : errs) if (!e.empty()) { err = e; return false; } err = "picture encoding failed"; return false; }
     size_t next = 0;
     for (size_t i = 0; i < ids.size(); ++i) {
         if (ids[i] != image_token) { out.ids.push_back(ids[i]); out.row_of.push_back(-1); continue; }
-        if (next >= files.size()) { err = "more image placeholders than files"; return false; }
-        std::vector<uint8_t> rgb, small;
-        int w = 0, h = 0;
-        if (!s.decode(files[next++], rgb, w, h, err)) return false;
-        if (std::max(w, h) > 200 * std::min(w, h)) { err = "picture aspect ratio is too extreme"; return false; }
-        int tw, th;
-        s.target_size(w, h, tw, th);
-        if (tw != w || th != h) { resize_rgb(rgb, w, h, small, tw, th); } else small = rgb;
-        std::vector<float> feat;
-        if (!s.encode(small.data(), tw, th, feat, err)) return false;
+        const std::vector<float>& feat = feats[next++];
         const int n = static_cast<int>(feat.size() / s.out_dim), base = static_cast<int>(s.rows.size() / s.out_dim);
         s.rows.insert(s.rows.end(), feat.begin(), feat.end());
         if (begin_token >= 0) { out.ids.push_back(begin_token); out.row_of.push_back(-1); }

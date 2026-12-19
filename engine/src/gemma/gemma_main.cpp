@@ -62,6 +62,7 @@ int main(int argc, char** argv) {
         else if (a == "--image-test") image_test = next();
         else if (a == "--eos") so.eos = parse_ints(next());
         else if (a == "--mmproj" || a == "--vision") so.mmproj = next();
+        else if (a == "--vision-gpus") so.vision_gpus = parse_ints(next());
         else if (a == "--image-tokens") { auto v = parse_ints(next()); if (v.size() == 2) { so.image_min_tokens = v[0]; so.image_max_tokens = v[1]; } }
         else if (a == "--image-ids") { auto v = parse_ints(next()); if (v.size() == 3) { so.image_token = v[0]; so.image_begin = v[1]; so.image_end = v[2]; } }
         else if (a == "--version") { printf("strata-gemma %s\n", STRATA_GEMMA_VERSION); return 0; }
@@ -70,7 +71,7 @@ int main(int argc, char** argv) {
     if (model.empty()) { fprintf(stderr, "usage: strata-gemma --model FILE.gguf [--gpu 0[,1..]] [--layer-split a,b] [--ctx N] (--serve | --info | --tokens-file F [--logits-out F | --gen N] | --bench)\n"); return 2; }
     std::string err;
     if (!image_test.empty()) {   // --mmproj F --image-test PIC --logits-out FEATURES: the picture rows, for checking against another implementation
-        auto v = VisionEncoder::create(so.mmproj, o.gpus.empty() ? 0 : o.gpus[0], so.image_min_tokens, so.image_max_tokens, err);
+        auto v = VisionEncoder::create(so.mmproj, o.gpus.empty() ? 0 : o.gpus[0], so.image_min_tokens, so.image_max_tokens, so.vision_gpus, err);
         if (!v) { fprintf(stderr, "strata-gemma: %s\n", err.c_str()); return 1; }
         PromptRows pr;
         const auto t0 = std::chrono::steady_clock::now();

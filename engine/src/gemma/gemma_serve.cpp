@@ -186,7 +186,7 @@ int run_serve(Engine& E, const std::string& model, const ServeOpts& so) {
     std::unique_ptr<VisionEncoder> vis;
     std::string verr;
     if (!so.mmproj.empty()) {
-        vis = VisionEncoder::create(so.mmproj, E.device(), so.image_min_tokens, so.image_max_tokens, verr);
+        vis = VisionEncoder::create(so.mmproj, E.device(), so.image_min_tokens, so.image_max_tokens, so.vision_gpus, verr);
         if (!vis) { proto("ERR vision: %s", verr.c_str()); return 1; }
     }
     std::string base = model;
