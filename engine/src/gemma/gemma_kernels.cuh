@@ -16,6 +16,8 @@ static_assert(sizeof(Q81) == 36, "Q81 layout");
 void launch_quant(const float* x, Q81* y, int K, int n, cudaStream_t s);
 // out[c * N + row] = sum_k W[row][k] * x[c][k], c < ncols (<= any; passes of MAX_COLS inside)
 void launch_mmvq(int type, const void* W, int N, int K, const Q81* xq, const float* xf, float* out, int ncols, cudaStream_t s);
+// the same product plus an optional low-rank adapter (A: [r][K], B: [N][r], scale): out = W x + scale * B (A x).  xq may be null for a big batch (the tensor-core path takes xf)
+void launch_mmvq_lora(int type, const void* W, int N, int K, const Q81* xq, const float* xf, float* out, int ncols, cudaStream_t s, const float* la, const float* lb, int r, float ls, float* lt);
 
 // y = [add +] rms_norm(x) * w   (w may be null: no weight).  rows of `dim`.
 void launch_rms(const float* x, const float* w, const float* add, float* y, int rows, int dim, float eps, cudaStream_t s);

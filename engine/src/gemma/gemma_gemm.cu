@@ -35,48 +35,82 @@ __device__ __forceinline__ void k4_sm(int j, const uint8_t* q, int& d, int& m) {
 }
 
 // one thread per output element; i indexes the dense [N][K] matrix (K multiple of the block size)
+// the value of element i of the dense [N][K] matrix
+template <int TYPE>
+__device__ __forceinline__ float elem(const uint8_t* __restrict__ w, size_t i) {
+    float v = 0.f;
+    if constexpr (TYPE == T_F32) {
+        v = reinterpret_cast<const float*>(w)[i];
+    } else if constexpr (TYPE == T_F16) {
+        v = __half2float(reinterpret_cast<const __half*>(w)[i]);
+    } else if constexpr (TYPE == T_BF16) {
+        v = bf2f(reinterpret_cast<const uint16_t*>(w)[i]);
+    } else if constexpr (TYPE == T_Q8_0) {
+        const uint8_t* b = w + (i >> 5) * 34;
+        v = __half2float(*reinterpret_cast<const __half*>(b)) * static_cast<int8_t>(b[2 + (i & 31)]);
+    } else if constexpr (TYPE == T_Q4_0) {
+        const uint8_t* b = w + (i >> 5) * 18;
+        const int j = static_cast<int>(i & 31);
+        const int q = j < 16 ? (b[2 + j] & 15) : (b[2 + j - 16] >> 4);
+        v = __half2float(*reinterpret_cast<const __half*>(b)) * (q - 8);
+    } else if constexpr (TYPE == T_Q4_K || TYPE == T_Q5_K) {
+        constexpr bool k5 = TYPE == T_Q5_K;
+        const uint8_t* b = w + (i >> 8) * (k5 ? 176 : 144);
+        const int r = static_cast<int>(i & 255), c = r >> 6, within = r & 63, sub = within >> 5, l = within & 31;
+        const float d = __half2float(*reinterpret_cast<const __half*>(b)), dmin = __half2float(*reinterpret_cast<const __half*>(b + 2));
+        const uint8_t* sc = b + 4;
+        const uint8_t* qs = b + (k5 ? 48 : 16);
+        int sd, sm;
+        k4_sm(2 * c + sub, sc, sd, sm);
+        int q = sub ? (qs[32 * c + l] >> 4) : (qs[32 * c + l] & 15);
+        if (k5) q += ((b[16 + l] >> (2 * c + sub)) & 1) << 4;
+        v = d * sd * q - dmin * sm;
+    } else if constexpr (TYPE == T_Q6_K) {
+        const uint8_t* b = w + (i >> 8) * 210;
+        const int r = static_cast<int>(i & 255), hh = r >> 7, rr = r & 127, quad = rr >> 5, l = rr & 31;
+        const uint8_t* ql = b + hh * 64;
+        const uint8_t* qh = b + 128 + hh * 32;
+        const int8_t* sc = reinterpret_cast<const int8_t*>(b + 192) + hh * 8;
+        const int lo = (quad & 1) ? ql[l + 32] : ql[l];
+        const int nib = quad < 2 ? (lo & 15) : (lo >> 4);
+        const int q = (nib | (((qh[l] >> (2 * quad)) & 3) << 4)) - 32;
+        v = __half2float(*reinterpret_cast<const __half*>(b + 208)) * sc[(l >> 4) + 2 * quad] * q;
+    }
+    return v;
+}
+
+// eight consecutive elements per thread (K is a multiple of 8, so they share a row).  la/lb (may be null): the low-rank adapter merged on the way, w + ls * B A
+// (A: [r][K], B: [rows][r]), computed in fp32 before the single rounding to the output type
 template <int TYPE, typename OT>
-__global__ void k_dequant(const uint8_t* __restrict__ w, OT* __restrict__ out, size_t n) {
-    for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += static_cast<size_t>(gridDim.x) * blockDim.x) {
-        float v = 0.f;
-        if constexpr (TYPE == T_F32) {
-            v = reinterpret_cast<const float*>(w)[i];
-        } else if constexpr (TYPE == T_F16) {
-            v = __half2float(reinterpret_cast<const __half*>(w)[i]);
-        } else if constexpr (TYPE == T_BF16) {
-            v = bf2f(reinterpret_cast<const uint16_t*>(w)[i]);
-        } else if constexpr (TYPE == T_Q8_0) {
-            const uint8_t* b = w + (i >> 5) * 34;
-            v = __half2float(*reinterpret_cast<const __half*>(b)) * static_cast<int8_t>(b[2 + (i & 31)]);
-        } else if constexpr (TYPE == T_Q4_0) {
-            const uint8_t* b = w + (i >> 5) * 18;
-            const int j = static_cast<int>(i & 31);
-            const int q = j < 16 ? (b[2 + j] & 15) : (b[2 + j - 16] >> 4);
-            v = __half2float(*reinterpret_cast<const __half*>(b)) * (q - 8);
-        } else if constexpr (TYPE == T_Q4_K || TYPE == T_Q5_K) {
-            constexpr bool k5 = TYPE == T_Q5_K;
-            const uint8_t* b = w + (i >> 8) * (k5 ? 176 : 144);
-            const int r = static_cast<int>(i & 255), c = r >> 6, within = r & 63, sub = within >> 5, l = within & 31;
-            const float d = __half2float(*reinterpret_cast<const __half*>(b)), dmin = __half2float(*reinterpret_cast<const __half*>(b + 2));
-            const uint8_t* sc = b + 4;
-            const uint8_t* qs = b + (k5 ? 48 : 16);
-            int sd, sm;
-            k4_sm(2 * c + sub, sc, sd, sm);
-            int q = sub ? (qs[32 * c + l] >> 4) : (qs[32 * c + l] & 15);
-            if (k5) q += ((b[16 + l] >> (2 * c + sub)) & 1) << 4;
-            v = d * sd * q - dmin * sm;
-        } else if constexpr (TYPE == T_Q6_K) {
-            const uint8_t* b = w + (i >> 8) * 210;
-            const int r = static_cast<int>(i & 255), hh = r >> 7, rr = r & 127, quad = rr >> 5, l = rr & 31;
-            const uint8_t* ql = b + hh * 64;
-            const uint8_t* qh = b + 128 + hh * 32;
-            const int8_t* sc = reinterpret_cast<const int8_t*>(b + 192) + hh * 8;
-            const int lo = (quad & 1) ? ql[l + 32] : ql[l];
-            const int nib = quad < 2 ? (lo & 15) : (lo >> 4);
-            const int q = (nib | (((qh[l] >> (2 * quad)) & 3) << 4)) - 32;
-            v = __half2float(*reinterpret_cast<const __half*>(b + 208)) * sc[(l >> 4) + 2 * quad] * q;
+__global__ void k_dequant(const uint8_t* __restrict__ w, OT* __restrict__ out, size_t n, const float* __restrict__ la, const float* __restrict__ lb, int r, float ls, int K) {
+    for (size_t i8 = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i8 < n / 8; i8 += static_cast<size_t>(gridDim.x) * blockDim.x) {
+        const size_t i = i8 * 8;
+        float v[8];
+#pragma unroll
+        for (int u = 0; u < 8; ++u) v[u] = elem<TYPE>(w, i + u);
+        if (la) {
+            const size_t row = i / K, k = i % K;
+            const float* br = lb + row * r;
+            float d[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            for (int j = 0; j < r; ++j) {
+                const float b = br[j];
+                const float4 a0 = *reinterpret_cast<const float4*>(la + static_cast<size_t>(j) * K + k);
+                const float4 a1 = *reinterpret_cast<const float4*>(la + static_cast<size_t>(j) * K + k + 4);
+                d[0] += b * a0.x; d[1] += b * a0.y; d[2] += b * a0.z; d[3] += b * a0.w;
+                d[4] += b * a1.x; d[5] += b * a1.y; d[6] += b * a1.z; d[7] += b * a1.w;
+            }
+#pragma unroll
+            for (int u = 0; u < 8; ++u) v[u] += ls * d[u];
         }
-        if constexpr (sizeof(OT) == 2) out[i] = __float2half(v); else out[i] = v;
+        if constexpr (sizeof(OT) == 2) {
+            __half2 h2[4];
+#pragma unroll
+            for (int u = 0; u < 4; ++u) h2[u] = __floats2half2_rn(v[2 * u], v[2 * u + 1]);
+            *reinterpret_cast<uint4*>(out + i) = *reinterpret_cast<uint4*>(h2);
+        } else {
+            *reinterpret_cast<float4*>(out + i) = make_float4(v[0], v[1], v[2], v[3]);
+            *reinterpret_cast<float4*>(out + i + 4) = make_float4(v[4], v[5], v[6], v[7]);
+        }
     }
 }
 
@@ -147,23 +181,21 @@ bool grow(T*& p, size_t& cap, size_t need) {
 bool env_off() { static const bool off = std::getenv("GEMMA_NO_GEMM") != nullptr; return off; }
 
 template <typename OT>
-void dequant_to(int type, const void* W, size_t n, OT* out, cudaStream_t s) {
-    const int blocks = static_cast<int>(std::min<size_t>((n + 255) / 256, 8192));
+void dequant_to(int type, const void* W, size_t n, OT* out, cudaStream_t s, const float* la = nullptr, const float* lb = nullptr, int r = 0, float ls = 0.f, int K = 1) {
+    const int blocks = static_cast<int>(std::min<size_t>((n / 8 + 255) / 256, 16384));
     const uint8_t* w = static_cast<const uint8_t*>(W);
     switch (type) {
-        case T_F32: k_dequant<T_F32, OT><<<blocks, 256, 0, s>>>(w, out, n); break;
-        case T_F16: k_dequant<T_F16, OT><<<blocks, 256, 0, s>>>(w, out, n); break;
-        case T_BF16: k_dequant<T_BF16, OT><<<blocks, 256, 0, s>>>(w, out, n); break;
-        case T_Q8_0: k_dequant<T_Q8_0, OT><<<blocks, 256, 0, s>>>(w, out, n); break;
-        case T_Q4_0: k_dequant<T_Q4_0, OT><<<blocks, 256, 0, s>>>(w, out, n); break;
-        case T_Q4_K: k_dequant<T_Q4_K, OT><<<blocks, 256, 0, s>>>(w, out, n); break;
-        case T_Q5_K: k_dequant<T_Q5_K, OT><<<blocks, 256, 0, s>>>(w, out, n); break;
-        case T_Q6_K: k_dequant<T_Q6_K, OT><<<blocks, 256, 0, s>>>(w, out, n); break;
+        case T_F32: k_dequant<T_F32, OT><<<blocks, 256, 0, s>>>(w, out, n, la, lb, r, ls, K); break;
+        case T_F16: k_dequant<T_F16, OT><<<blocks, 256, 0, s>>>(w, out, n, la, lb, r, ls, K); break;
+        case T_BF16: k_dequant<T_BF16, OT><<<blocks, 256, 0, s>>>(w, out, n, la, lb, r, ls, K); break;
+        case T_Q8_0: k_dequant<T_Q8_0, OT><<<blocks, 256, 0, s>>>(w, out, n, la, lb, r, ls, K); break;
+        case T_Q4_0: k_dequant<T_Q4_0, OT><<<blocks, 256, 0, s>>>(w, out, n, la, lb, r, ls, K); break;
+        case T_Q4_K: k_dequant<T_Q4_K, OT><<<blocks, 256, 0, s>>>(w, out, n, la, lb, r, ls, K); break;
+        case T_Q5_K: k_dequant<T_Q5_K, OT><<<blocks, 256, 0, s>>>(w, out, n, la, lb, r, ls, K); break;
+        case T_Q6_K: k_dequant<T_Q6_K, OT><<<blocks, 256, 0, s>>>(w, out, n, la, lb, r, ls, K); break;
         default: break;
     }
 }
-void dequant_to_half(int type, const void* W, size_t n, __half* out, cudaStream_t s) { dequant_to<__half>(type, W, n, out, s); }
-
 bool supported(int type, int K) {
     switch (type) {
         case T_F32: case T_F16: case T_BF16: return true;
@@ -182,7 +214,7 @@ void* gemm_handle(cudaStream_t s) {
     return c ? c->h : nullptr;
 }
 
-bool launch_gemm(int type, const void* W, int N, int K, const float* xf, float* out, int ncols, cudaStream_t s) {
+bool launch_gemm(int type, const void* W, int N, int K, const float* xf, float* out, int ncols, cudaStream_t s, const LoraRef* lora) {
     if (env_off() || !xf || ncols < GEMM_MIN_COLS || !supported(type, K)) return false;
     const size_t welems = static_cast<size_t>(N) * K;
     if (welems > GEMM_MAX_WEIGHT_ELEMS) return false;
@@ -192,7 +224,7 @@ bool launch_gemm(int type, const void* W, int N, int K, const float* xf, float* 
     if (ref32) {
         static float* wf = nullptr; static size_t wfcap = 0;
         if (!grow(wf, wfcap, welems)) return false;
-        dequant_to<float>(type, W, welems, wf, s);
+        dequant_to<float>(type, W, welems, wf, s, lora ? lora->A : nullptr, lora ? lora->B : nullptr, lora ? lora->r : 0, lora ? lora->scale : 0.f, K);
         const float one = 1.f, zero = 0.f;
         cublasSetMathMode(c->h, CUBLAS_PEDANTIC_MATH);
         const cublasStatus_t st = cublasGemmEx(c->h, CUBLAS_OP_T, CUBLAS_OP_N, N, ncols, K, &one, wf, CUDA_R_32F, K, xf, CUDA_R_32F, K, &zero, out, CUDA_R_32F, N, CUBLAS_COMPUTE_32F_PEDANTIC,
@@ -200,11 +232,11 @@ bool launch_gemm(int type, const void* W, int N, int K, const float* xf, float* 
         cublasSetMathMode(c->h, CUBLAS_DEFAULT_MATH);
         return st == CUBLAS_STATUS_SUCCESS;
     }
-    const bool direct = type == T_F16;
+    const bool direct = type == T_F16 && !lora;
     if (!direct && !grow(c->w, c->wcap, welems)) return false;
     if (!grow(c->x, c->xcap, static_cast<size_t>(ncols) * K) || !grow(c->inv, c->icap, static_cast<size_t>(ncols))) return false;
     const __half* wh = direct ? static_cast<const __half*>(W) : c->w;
-    if (!direct) dequant_to_half(type, W, welems, c->w, s);
+    if (!direct) dequant_to<__half>(type, W, welems, c->w, s, lora ? lora->A : nullptr, lora ? lora->B : nullptr, lora ? lora->r : 0, lora ? lora->scale : 0.f, K);
     k_prep<<<ncols, 256, 0, s>>>(xf, c->x, c->inv, K);
     const float one = 1.f, zero = 0.f;
     const cublasStatus_t st = cublasGemmEx(c->h, CUBLAS_OP_T, CUBLAS_OP_N, N, ncols, K, &one, wh, CUDA_R_16F, K, c->x, CUDA_R_16F, K, &zero, out, CUDA_R_32F, N, CUBLAS_COMPUTE_32F,

@@ -1,6 +1,8 @@
 #include "gemma_kernels.cuh"
 #include "gemma_gemm.hpp"
 #include <vector>
+#include <map>
+#include <mutex>
 #include <cstdlib>
 #include <cmath>
 #include "gemma_gguf.hpp"
@@ -413,6 +415,31 @@ void launch_quant(const float* x, Q81* y, int K, int n, cudaStream_t s) { k_quan
 
 static void mmvq_kernels(int type, const void* W, int N, int K, const Q81* xq, const float* xf, float* out, int ncols, cudaStream_t s);
 
+// a quantized weight needs the Q8_1 activations: made here, in a scratch kept per stream, when the caller skipped them (it expected the tensor-core path)
+static const Q81* ensure_q81(int type, const Q81* xq, const float* xf, int K, int ncols, cudaStream_t s) {
+    if (xq || !xf || type == T_F32 || type == T_F16 || type == T_BF16) return xq;
+    static std::map<cudaStream_t, std::pair<Q81*, size_t>> scratch;
+    static std::mutex mu;
+    std::lock_guard<std::mutex> lk(mu);
+    auto& e = scratch[s];
+    const size_t need = static_cast<size_t>(ncols) * (K / 32);
+    if (e.second < need) {
+        if (e.first) cudaFree(e.first);
+        e.first = nullptr; e.second = 0;
+        if (cudaMalloc(&e.first, need * sizeof(Q81)) != cudaSuccess) { cudaGetLastError(); return nullptr; }
+        e.second = need;
+    }
+    launch_quant(xf, e.first, K, ncols, s);
+    return e.first;
+}
+
+void launch_mmvq_lora(int type, const void* W, int N, int K, const Q81* xq, const float* xf, float* out, int ncols, cudaStream_t s, const float* la, const float* lb, int r, float ls, float* lt) {
+    const LoraRef ref{la, lb, r, ls};
+    if (launch_gemm(type, W, N, K, xf, out, ncols, s, la ? &ref : nullptr)) return;
+    mmvq_kernels(type, W, N, K, ensure_q81(type, xq, xf, K, ncols, s), xf, out, ncols, s);
+    if (la) launch_lora(la, lb, r, ls, xf, lt, out, ncols, K, N, s);
+}
+
 void launch_mmvq(int type, const void* W, int N, int K, const Q81* xq, const float* xf, float* out, int ncols, cudaStream_t s) {
     if (launch_gemm(type, W, N, K, xf, out, ncols, s)) {
         static const bool check = std::getenv("GEMMA_GEMM_CHECK") != nullptr;
@@ -439,7 +466,7 @@ void launch_mmvq(int type, const void* W, int N, int K, const Q81* xq, const flo
         }
         return;
     }
-    mmvq_kernels(type, W, N, K, xq, xf, out, ncols, s);
+    mmvq_kernels(type, W, N, K, ensure_q81(type, xq, xf, K, ncols, s), xf, out, ncols, s);
 }
 
 static void mmvq_kernels(int type, const void* W, int N, int K, const Q81* xq, const float* xf, float* out, int ncols, cudaStream_t s) {

@@ -1,4 +1,5 @@
 #include "gemma_engine.hpp"
+#include "gemma_gemm.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -551,6 +552,13 @@ struct Engine::Impl {
         const int nl_ple = c.phys.empty() ? c.n_layers : c.n_phys;
         auto lora = [&](const Lo& lo, const float* x, float* y, int K, int N) { if (lo.A) { launch_lora(lo.A, lo.B, lo.r, lo.scale, x, gp.lt, y, n, K, N, s); pm(s, "lora"); } };
         if (prof.on) { cudaStreamSynchronize(s); prof.last = std::chrono::steady_clock::now(); }
+        // a big batch goes to the tensor-core products, which take the activations as floats and merge the adapter into the weight they build
+        const bool big = n >= GEMM_MIN_COLS && gemm_available();
+        const Q81* xqp = big ? nullptr : gp.xq;
+        auto mml = [&](const W& w, const Lo& lo, const float* x, float* y, int K, int N) {
+            launch_mmvq_lora(w.type, w.p, N, K, xqp, x, y, n, s, lo.A, lo.B, lo.r, lo.scale, gp.lt);
+            pm(s, "gemm");
+        };
         for (int il = gp.l0; il < gp.l1; ++il) {
             if (run_T < loop_T && !is_copy.empty() && is_copy[il]) continue;
             const LayerW& L = gp.L[il - gp.l0];
@@ -563,23 +571,17 @@ struct Engine::Impl {
             launch_rms(gp.x, L.attn_norm, nullptr, gp.xn, n, E, c.eps, s);
             pm(s, "norm");
             dbg(gp, "attn_norm", gp.xn, size_t(n) * E, il);
-            launch_quant(gp.xn, gp.xq, E, n, s);
+            if (!big) launch_quant(gp.xn, gp.xq, E, n, s);
             pm(s, "quant");
-            launch_mmvq(L.q.type, L.q.p, QD, E, gp.xq, gp.xn, gp.q, n, s);
-            pm(s, "gemm");
-            lora(L.lq, gp.xn, gp.q, E, QD);
+            mml(L.q, L.lq, gp.xn, gp.q, E, QD);
             dbg(gp, "q", gp.q, size_t(n) * QD, il);
-            if (c.attn_gate) launch_mmvq(L.agate.type, L.agate.p, QD, E, gp.xq, gp.xn, gp.gate, n, s);
-            pm(s, "gemm");
+            if (c.attn_gate) mml(L.agate, Lo{}, gp.xn, gp.gate, E, QD);
             launch_qprep(gp.q, n, H, hd, L.q_norm, c.eps, gp.pos, fr, mode, s);
             pm(s, "rope/kv");
             dbg(gp, "qprep", gp.q, size_t(n) * QD, il);
             if (own) {
-                launch_mmvq(L.k.type, L.k.p, KD, E, gp.xq, gp.xn, gp.k, n, s);
-            pm(s, "gemm");
-                lora(L.lk, gp.xn, gp.k, E, KD);
-                if (L.v.p) { launch_mmvq(L.v.type, L.v.p, KD, E, gp.xq, gp.xn, gp.v, n, s); lora(L.lv, gp.xn, gp.v, E, KD); }
-            pm(s, "gemm");
+                mml(L.k, L.lk, gp.xn, gp.k, E, KD);
+                if (L.v.p) mml(L.v, L.lv, gp.xn, gp.v, E, KD);
                 const float* vsrc = L.v.p ? gp.v : gp.k;
                 // keys are normed and rotated, values only normed (Gemma 4); a layer without attn_v uses the raw keys as values
                 launch_kvstore(gp.k, vsrc, n, KVH, hd, L.k_norm, c.v_norm, c.eps, gp.pos, fr, mode, gp.kv[il].k, gp.kv[il].v, gp.kv[il].cap, s);
@@ -593,32 +595,24 @@ struct Engine::Impl {
             pm(s, "attention");
             dbg(gp, "attn", gp.att, size_t(n) * QD, il);
             if (c.attn_gate) launch_sigmoid_mul(gp.att, gp.gate, static_cast<size_t>(n) * QD, s);
-            launch_quant(gp.att, gp.xq, QD, n, s);
+            if (!big) launch_quant(gp.att, gp.xq, QD, n, s);
             pm(s, "quant");
-            launch_mmvq(L.o.type, L.o.p, E, QD, gp.xq, gp.att, gp.tmp, n, s);
-            pm(s, "gemm");
-            lora(L.lo, gp.att, gp.tmp, QD, E);
+            mml(L.o, L.lo, gp.att, gp.tmp, QD, E);
             dbg(gp, "o", gp.tmp, size_t(n) * E, il);
             launch_rms(gp.tmp, L.post_attn, gp.x, gp.x, n, E, c.post_eps, s);
             pm(s, "norm");
             dbg(gp, "x_attn", gp.x, size_t(n) * E, il);
             launch_rms(gp.x, L.ffn_norm, nullptr, gp.xn, n, E, c.eps, s);
             pm(s, "norm");
-            launch_quant(gp.xn, gp.xq, E, n, s);
+            if (!big) launch_quant(gp.xn, gp.xq, E, n, s);
             pm(s, "quant");
-            launch_mmvq(L.gate.type, L.gate.p, FF, E, gp.xq, gp.xn, gp.ffg, n, s);
-            pm(s, "gemm");
-            launch_mmvq(L.up.type, L.up.p, FF, E, gp.xq, gp.xn, gp.ffu, n, s);
-            pm(s, "gemm");
-            lora(L.lg, gp.xn, gp.ffg, E, FF);
-            lora(L.lu, gp.xn, gp.ffu, E, FF);
+            mml(L.gate, L.lg, gp.xn, gp.ffg, E, FF);
+            mml(L.up, L.lu, gp.xn, gp.ffu, E, FF);
             launch_geglu(gp.ffg, gp.ffu, gp.ffg, static_cast<size_t>(n) * FF, c.gelu, s);
             pm(s, "elementwise");
-            launch_quant(gp.ffg, gp.xq, FF, n, s);
+            if (!big) launch_quant(gp.ffg, gp.xq, FF, n, s);
             pm(s, "quant");
-            launch_mmvq(L.down.type, L.down.p, E, FF, gp.xq, gp.ffg, gp.tmp, n, s);
-            pm(s, "gemm");
-            lora(L.ld, gp.ffg, gp.tmp, FF, E);
+            mml(L.down, L.ld, gp.ffg, gp.tmp, FF, E);
             dbg(gp, "ffn", gp.tmp, size_t(n) * E, il);
             launch_rms(gp.tmp, L.post_ffn, gp.x, gp.x, n, E, c.post_eps, s);
             pm(s, "norm");
