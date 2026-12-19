@@ -66,7 +66,7 @@ def inspect(path) -> dict:
 def problem(path, main=None) -> str | None:
     """Why this file is not a shared drafter Strata can run (and, with `main` - the model's first GGUF file - not for that model), in plain words; None when it is one.
 
-    Checked: a qwen4exp GGUF with an MTP block `blk.<trunk>` of the tensors the runtime packs, marked shared, a dense draft block (compress ratio 0: the runtime has no compressed-attention state),
+    Checked: a qwen4exp GGUF with an MTP block `blk.<trunk>` of the tensors the runtime packs, marked shared, (a draft block with a compressed-attention ratio is accepted: its indexer is not used and the draft layer attends densely over its recent window),
     and - when the main model's file is given - the same width, experts and (when both files list a tokenizer) the same vocabulary size, which is llama.cpp's own rule for the shared tensors."""
     name = Path(str(path)).name
     try:
@@ -85,14 +85,6 @@ def problem(path, main=None) -> str | None:
         b = f"blk.{trunk}.{pair}"
         if f"{b}_down_inject.weight" not in names and not (f"{b}_down.weight" in names and f"{b}_inject.weight" in names):
             return f"{name} has no usable draft layer (missing {b}_down_inject.weight or {b}_down.weight and {b}_inject.weight)"
-    ratios = meta.get("qwen4exp.attention.compress_ratios")
-    if ratios is not None:
-        try:
-            ratio = int(list(ratios)[trunk])
-        except (IndexError, TypeError, ValueError):
-            ratio = 0
-        if ratio > 0:
-            return f"{name}: its draft block has compress ratio {ratio}; only a dense draft block (ratio 0) is supported"
     if main is not None:
         try:
             m = _facts(main)                                     # the main model: any qwen4exp file (shard 1 carries the keys and the tokenizer)

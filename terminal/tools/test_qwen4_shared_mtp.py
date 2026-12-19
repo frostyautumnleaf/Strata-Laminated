@@ -166,12 +166,14 @@ class Pack(unittest.TestCase):
             want = quants.dequantize(q8(refs["hc_attn_inject.weight"]), "Q8_0").reshape(HC, HC_DIM)       # (the file holds it as Q8_0)
             np.testing.assert_allclose(got.view(np.float32).reshape(HC, HC_DIM), want, rtol=0.02, atol=1e-3)
 
-    def test_a_compressed_attention_block_is_refused(self):
+    def test_a_compressed_attention_block_is_packed_without_its_indexer(self):
+        # the Swift fine-tunes mark their draft block compress ratio 4 (the model's sparse indexer): the draft layer attends densely over its window instead
         with tempfile.TemporaryDirectory() as td:
             src = Path(td) / "d.gguf"
             write_drafter(src, ratio=4)
-            with self.assertRaisesRegex(ValueError, "compress ratio 4"):
-                MTP_RT.build_mtp_rt(src, Path(td) / "rt", experts_fmt="native")
+            info = MTP_RT.build_mtp_rt(src, Path(td) / "rt", experts_fmt="native")
+            self.assertTrue((Path(td) / "rt" / "dense.bin").is_file())
+            self.assertTrue(info["shared"])
 
     def test_a_head_with_its_own_embedding_is_not_shared_but_packs_the_same(self):
         with tempfile.TemporaryDirectory() as td:
@@ -209,7 +211,7 @@ class Check(unittest.TestCase):
             write_drafter(d, shared=False, key=False, with_head=True)
             self.assertIn("not a shared drafter", SD.problem(d))
             write_drafter(d, ratio=4)
-            self.assertIn("compress ratio", SD.problem(d))
+            self.assertIsNone(SD.problem(d))                      # a compressed-attention draft block is usable (no indexer)
             self.assertIn("cannot be read", SD.problem(td / "none.gguf"))
             (td / "junk.gguf").write_bytes(b"not a gguf at all" * 4)
             self.assertIn("cannot be read", SD.problem(td / "junk.gguf"))

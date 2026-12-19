@@ -564,9 +564,14 @@ In setup (`strata launch`, `setup.py`), an MTP file of your own is used instead 
 llama.cpp, unslothai/llama.cpp#240; for example `mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf`, 2.8 GB instead of 4.9 GB) borrows both from the model it drafts for.  Strata's draft layer always
 did: the engine reads the embedding and the output from the main model, and `dense.bin` never carries them, so the same converter packs such a file (`tools/qwen4_mtp_rt.py --experts native`,
 which also reads the file's separate `hc_*_down` / `hc_*_inject` tensors as well as the merged form).  What is new is the check and the way in: `strata_control/shared_drafter.py` says in plain
-words why a file is not usable (not shared, no draft block, a compressed-attention draft block, or another width, expert count or vocabulary than the model's), and the Flash-Next install uses
+words why a file is not usable (not shared, no draft block, or another width, expert count or vocabulary than the model's), and the Flash-Next install uses
 one named with `--gguf-file mtp=PATH`, or a `mtp-*-shared-*.gguf` beside the model or in its `MTP/` folder, instead of fetching the ~5 GB of MTP tensors.  The runtime is `mtp-rt-<file name>`
 next to the usual `rt` folder, which is left as it was.  The draft layer only works beside the model of the same width and vocabulary (as in llama.cpp, where it runs as an MTP draft only).
+
+**A draft block marked compress ratio 4** (the Swift fine-tunes' own `blk.40`, which carries `indexer.*` tensors like the model's attention layers) is packed like any other: the runtime does not use its indexer, so the draft
+layer attends densely over its window of recent tokens. That is the model's own attention while the context is within 2051 tokens (the indexer then selects every token) and an approximation of it beyond; the target
+verifies every draft, so the text never changes, only the acceptance can. Measured on Swift-Qwen4-35B-A3B-Q8_K_XL (three RTX 3060, `--spec 4`): 59-73% of the drafts accepted, 62-73 tokens/s against 51 without drafting, and
+72% accepted after a 14k-token prompt. A block whose experts are BF16, F16 or F32 in the file (the Swift Q8 file keeps them BF16) is quantized to Q8_0 by `tools/qwen4_mtp_rt.py --experts native`, for the engine has no native kernel for them.
 
 Measured on an RTX 5070 Ti (UD-Q4_K_XL, `--spec 3`, the bench's two runs, 26 requests each, temperature 0), the same converter on both files:
 

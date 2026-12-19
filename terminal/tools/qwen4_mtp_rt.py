@@ -166,8 +166,10 @@ def _build_mtp_rt_from_reader(r, out_dir: Path, experts_fmt: str = "iq4_nl") -> 
     tens = {t.name: t for t in r.tensors}
     shared = is_shared_drafter(meta, tens)       # shared or not, the runtime reads token_embd / output from the main model and dense.bin never carries them
 
-    # The draft layer the engine runs is one dense full-attention block.  A block that has a compressed-attention ratio (the indexer's k-pool path) needs state this runtime does not have;
-    # llama.cpp's own shared heads are ratio 0 there (old converted heads mark the MTP block dense), so a file that says otherwise is refused instead of drafting wrong tokens.
+    # The draft layer the engine runs is one full-attention block that attends densely over the last `window` tokens.  A block the file marks with a compressed-attention ratio (the model's own
+    # sparse indexer: top 512 groups of 4 tokens, so every token while the context is within 2051) is run the same way: its `indexer.*` tensors are not packed.  The attention is the model's
+    # own while the context is that short and a recent-window approximation beyond it.  Every draft is verified by the target, so the output never changes; only how many drafts are
+    # accepted can, and `strata mtp` prints the acceptance (`draft acceptance = ...`).
     ratios = meta.get(p + "attention.compress_ratios")
     if ratios is not None:
         try:
@@ -175,7 +177,8 @@ def _build_mtp_rt_from_reader(r, out_dir: Path, experts_fmt: str = "iq4_nl") -> 
         except (IndexError, TypeError, ValueError):
             ratio = 0
         if ratio > 0:
-            raise ValueError(f"the MTP block (blk.{trunk}) has compress ratio {ratio}: only a dense draft block (ratio 0) is supported")
+            print(f"qwen4_mtp_rt: the MTP block (blk.{trunk}) has compress ratio {ratio}: its indexer is not used, the draft layer attends densely over its window of recent tokens",
+                  file=sys.stderr)
 
     def req(suffix: str):
         full = b + suffix
@@ -279,6 +282,10 @@ def _build_mtp_rt_from_reader(r, out_dir: Path, experts_fmt: str = "iq4_nl") -> 
     src_u_type = int(up_t.tensor_type)
     src_d_type = int(down_t.tensor_type)
 
+    if experts_fmt == "native" and {src_g_type, src_u_type, src_d_type} & {int(gguf.GGMLQuantizationType.BF16), int(gguf.GGMLQuantizationType.F16), int(gguf.GGMLQuantizationType.F32)}:
+        # the engine's native expert kernels read the block formats (Q8_0, the K-quants, IQ4_NL ...), not 16/32-bit floats: such experts are quantized to Q8_0 (the draft layer's usual form)
+        print("qwen4_mtp_rt: the draft block's experts are not in a block format; they are quantized to Q8_0", file=sys.stderr)
+        experts_fmt = "q8_0"
     if experts_fmt == "native":
         if src_g_type != src_u_type:
             raise ValueError(f"native experts require gate_type == up_type, got {src_g_type} vs {src_u_type}")
