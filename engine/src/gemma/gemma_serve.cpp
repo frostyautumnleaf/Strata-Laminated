@@ -231,15 +231,16 @@ int run_serve(Engine& E, const std::string& model, const ServeOpts& so) {
         const int limit = std::min(q.max_new, std::max(0, max_ctx - T0 - 1));
         const double t_req = now_s();
         // ---- prefix reuse: the common prefix of the resident tokens and this prompt, if the sliding caches still hold it
+        // (a resident picture row is a negative id: the match stops at the first picture, so only the text before it is reused; an agent step is
+        // the same system prompt and history with four new pictures after it)
         int common = 0;
-        if (!has_images) {
+        {
             const int m = std::min<int>(static_cast<int>(tok.size()), T0 - 1);
-            while (common < m && tok[common] == q.ids[common]) ++common;
+            while (common < m && tok[common] == q.ids[common] && !(has_images && pr.row_of[common] >= 0)) ++common;
         }
         const int fed = static_cast<int>(tok.size());
         int start = common;
         if (start > 0 && fed - start > E.rollback_slack()) start = 0;   // the sliding layers no longer hold the positions before `start`
-        for (const int t : tok) if (t <= -2) { start = std::min(start, 0); break; }   // pictures are not matched
         tok.assign(q.ids.begin(), q.ids.begin() + start);
         if (start > 0) proto("RESUME %d", start);
         // ---- prefill
