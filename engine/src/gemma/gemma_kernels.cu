@@ -500,6 +500,7 @@ __global__ void k_gate_mix(float* x, const float* xin, const float* g, size_t n,
     for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += static_cast<size_t>(gridDim.x) * blockDim.x) x[i] = xin[i] + g[i % E] * (x[i] - xin[i]);
 }
 void launch_lora(const float* A, const float* B, int r, float scale, const float* x, float* t, float* y, int n, int K, int N, cudaStream_t s) {
+    if (launch_lora_gemm(A, B, r, scale, x, t, y, n, K, N, s)) return;
     k_lora_down<<<dim3(n, r), 128, 0, s>>>(A, x, t, K, r);
     k_lora_up<<<dim3(n, (N + 127) / 128), 128, 0, s>>>(B, t, y, N, r, scale);
 }

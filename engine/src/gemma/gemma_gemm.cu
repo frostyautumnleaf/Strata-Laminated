@@ -215,4 +215,14 @@ bool launch_gemm(int type, const void* W, int N, int K, const float* xf, float* 
     return true;
 }
 
+// y[n][N] += scale * B (A x) with fp32 products: t = x A^T (n x r), y += scale * t B^T.  A: [r][K], B: [N][r].
+bool launch_lora_gemm(const float* A, const float* B, int r, float scale, const float* x, float* t, float* y, int n, int K, int N, cudaStream_t s) {
+    if (env_off() || n < GEMM_MIN_COLS) return false;
+    Ctx* c = ctx_for(s);
+    if (!c) return false;
+    const float one = 1.f, zero = 0.f;
+    if (cublasGemmEx(c->h, CUBLAS_OP_T, CUBLAS_OP_N, r, n, K, &one, A, CUDA_R_32F, K, x, CUDA_R_32F, K, &zero, t, CUDA_R_32F, r, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) return false;
+    return cublasGemmEx(c->h, CUBLAS_OP_T, CUBLAS_OP_N, N, n, r, &scale, B, CUDA_R_32F, r, t, CUDA_R_32F, r, &one, y, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS;
+}
+
 }  // namespace strata::gemma

@@ -206,6 +206,8 @@ int run_serve(Engine& E, const std::string& model, const ServeOpts& so) {
         std::string perr;
         if (!parse_gen(line, q, perr)) { proto("ERR %s", perr.c_str()); continue; }
         in.stop.store(false);
+        const double t_line = now_s();
+        double t_req_pic = 0;
         // ---- pictures: encode, expand the placeholder to its run of picture rows
         PromptRows pr;
         const bool has_images = !q.images.empty();
@@ -218,6 +220,7 @@ int run_serve(Engine& E, const std::string& model, const ServeOpts& so) {
             if (!vis->build_prompt(q.ids, q.images, so.image_token, so.image_begin, so.image_end, pr, ierr)) { proto("ERR image: %s", ierr.c_str()); continue; }
             for (size_t i = 0; i < pr.counts.size(); ++i) proto("IMG %zu %d", i + 1, pr.counts[i]);
             fprintf(stderr, "[vision] %zu picture(s) encoded in %.2f s\n", pr.counts.size(), now_s() - tp);
+            t_req_pic = now_s() - tp;
             q.ids = pr.ids;
         }
         if (E.max_passes() > 1 && E.set_passes(q.loop_passes)) tok.clear();   // the caches were made by another number of passes
@@ -351,6 +354,7 @@ int run_serve(Engine& E, const std::string& model, const ServeOpts& so) {
         proto("STAT prefetch_hit=0 h2d_mb_per_tok=0 ssd_mb_per_tok=0 decode_tps=%.2f prefill_tps=%.1f%s", made > 1 ? (made - 1) / std::max(1e-9, decode_ms / 1000.0) : 0.0,
               T0 - start > 0 ? (T0 - start) / std::max(1e-9, prompt_ms / 1000.0) : 0.0,
               use_mtp ? (" mtp_drafted=" + std::to_string(mtp_drafted) + " mtp_accepted=" + std::to_string(mtp_accepted)).c_str() : "");
+        if (std::getenv("GEMMA_TRACE")) fprintf(stderr, "[trace] picture work %.0f ms, prompt %d tokens (%d reused) read in %.0f ms, %d tokens in %.0f ms, since the line arrived %.0f ms\n", (t_req_pic) * 1000.0, T0, start, prompt_ms, made, decode_ms, (now_s() - t_line) * 1000.0);
         proto("DONE %d %d %.1f %.1f %s 0 0 %d 0 0", made, T0, prompt_ms, decode_ms, finish, start);
         (void)t_req;
     }

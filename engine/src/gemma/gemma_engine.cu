@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <map>
 #include <cstring>
 #include <cuda_runtime.h>
 #include <set>
@@ -364,7 +365,7 @@ struct Engine::Impl {
         if ((lf || af) && !alloc(gp, gp.lt, N * 64, err)) return false;
         if (!alloc(gp, gp.x, N * E, err) || !alloc(gp, gp.xn, N * E, err) || !alloc(gp, gp.tmp, N * E, err) || !alloc(gp, gp.q, N * QH, err) || !alloc(gp, gp.k, N * KH, err) ||
             !alloc(gp, gp.v, N * KH, err) || !alloc(gp, gp.att, N * QH, err) || !alloc(gp, gp.ffg, N * FF, err) || !alloc(gp, gp.ffu, N * FF, err) ||
-            !alloc(gp, gp.xq, N * kmax / 32, err) || !alloc(gp, gp.pos, N, err) || !alloc(gp, gp.part, static_cast<size_t>(c.n_head) * (c.max_hd() + 2) * 512, err)) return false;
+            !alloc(gp, gp.xq, N * kmax / 32, err) || !alloc(gp, gp.pos, N, err) || !alloc(gp, gp.part, static_cast<size_t>(c.n_head) * (c.max_hd() + 2) * std::max<size_t>(512, N), err)) return false;   // n * nsplit <= max(512, chunk)
         if (c.attn_gate && !alloc(gp, gp.gate, N * QH, err)) return false;
         if (c.ple_dim) {
             if (!alloc(gp, gp.pg, N * c.ple_dim, err) || !alloc(gp, gp.pli, N * PLw, err)) return false;
@@ -534,11 +535,22 @@ struct Engine::Impl {
         size_t mi = 0; for (size_t i = 0; i < cnt; ++i) if (std::fabs(h[i]) > std::fabs(h[mi])) mi = i;
         fprintf(stderr, "dbg L%d %-10s nan=%zu norm=%.4f first=%.5f max=%.3f@%zu\n", il, what, nan, std::sqrt(ss), h[0], h[mi], mi);
     }
+    // GEMMA_PROF=1: wall time per kind of operation (the stream is synchronised at every mark), printed on exit - for finding where a prompt's time goes
+    struct Prof { std::map<std::string, double> t; std::chrono::steady_clock::time_point last; bool on = std::getenv("GEMMA_PROF") != nullptr; int calls = 0;
+        ~Prof() { if (!on || t.empty()) return; double tot = 0; for (auto& kv : t) tot += kv.second; fprintf(stderr, "[prof] total %.0f ms\n", tot * 1000); for (auto& kv : t) fprintf(stderr, "[prof] %-10s %8.1f ms %5.1f%%\n", kv.first.c_str(), kv.second * 1000, 100 * kv.second / tot); } } prof;
+    void pm(cudaStream_t s, const char* what) {
+        if (!prof.on) return;
+        cudaStreamSynchronize(s);
+        const auto now = std::chrono::steady_clock::now();
+        prof.t[what] += std::chrono::duration<double>(now - prof.last).count();
+        prof.last = now;
+    }
     bool run_layers(Gpu& gp, int n, int pos0, std::string& err) {
         const int E = c.n_embd, H = c.n_head, KVH = c.n_kv;
         cudaStream_t s = gp.st;
         const int nl_ple = c.phys.empty() ? c.n_layers : c.n_phys;
-        auto lora = [&](const Lo& lo, const float* x, float* y, int K, int N) { if (lo.A) launch_lora(lo.A, lo.B, lo.r, lo.scale, x, gp.lt, y, n, K, N, s); };
+        auto lora = [&](const Lo& lo, const float* x, float* y, int K, int N) { if (lo.A) { launch_lora(lo.A, lo.B, lo.r, lo.scale, x, gp.lt, y, n, K, N, s); pm(s, "lora"); } };
+        if (prof.on) { cudaStreamSynchronize(s); prof.last = std::chrono::steady_clock::now(); }
         for (int il = gp.l0; il < gp.l1; ++il) {
             if (run_T < loop_T && !is_copy.empty() && is_copy[il]) continue;
             const LayerW& L = gp.L[il - gp.l0];
@@ -549,55 +561,80 @@ struct Engine::Impl {
             const int mode = c.rope_mode(il);
             const float* fr = c.swa[il] ? gp.f_swa : gp.f_full;
             launch_rms(gp.x, L.attn_norm, nullptr, gp.xn, n, E, c.eps, s);
+            pm(s, "norm");
             dbg(gp, "attn_norm", gp.xn, size_t(n) * E, il);
             launch_quant(gp.xn, gp.xq, E, n, s);
+            pm(s, "quant");
             launch_mmvq(L.q.type, L.q.p, QD, E, gp.xq, gp.xn, gp.q, n, s);
+            pm(s, "gemm");
             lora(L.lq, gp.xn, gp.q, E, QD);
             dbg(gp, "q", gp.q, size_t(n) * QD, il);
             if (c.attn_gate) launch_mmvq(L.agate.type, L.agate.p, QD, E, gp.xq, gp.xn, gp.gate, n, s);
+            pm(s, "gemm");
             launch_qprep(gp.q, n, H, hd, L.q_norm, c.eps, gp.pos, fr, mode, s);
+            pm(s, "rope/kv");
             dbg(gp, "qprep", gp.q, size_t(n) * QD, il);
             if (own) {
                 launch_mmvq(L.k.type, L.k.p, KD, E, gp.xq, gp.xn, gp.k, n, s);
+            pm(s, "gemm");
                 lora(L.lk, gp.xn, gp.k, E, KD);
                 if (L.v.p) { launch_mmvq(L.v.type, L.v.p, KD, E, gp.xq, gp.xn, gp.v, n, s); lora(L.lv, gp.xn, gp.v, E, KD); }
+            pm(s, "gemm");
                 const float* vsrc = L.v.p ? gp.v : gp.k;
                 // keys are normed and rotated, values only normed (Gemma 4); a layer without attn_v uses the raw keys as values
                 launch_kvstore(gp.k, vsrc, n, KVH, hd, L.k_norm, c.v_norm, c.eps, gp.pos, fr, mode, gp.kv[il].k, gp.kv[il].v, gp.kv[il].cap, s);
+            pm(s, "rope/kv");
             }
             const KV& kv = gp.kv[src];
             const int keys = c.swa[il] ? std::min(c.window, pos0 + n) : pos0 + n;
             int nsplit = std::max(1, std::min(32, (keys + 127) / 128));
             nsplit = std::max(1, std::min(nsplit, 512 / n));
             launch_attention(gp.q, kv.k, kv.v, gp.att, gp.part, n, H, KVH, hd, kv.cap, c.swa[il] ? c.window : 0, c.attn_scale, gp.pos, nsplit, s);
+            pm(s, "attention");
             dbg(gp, "attn", gp.att, size_t(n) * QD, il);
             if (c.attn_gate) launch_sigmoid_mul(gp.att, gp.gate, static_cast<size_t>(n) * QD, s);
             launch_quant(gp.att, gp.xq, QD, n, s);
+            pm(s, "quant");
             launch_mmvq(L.o.type, L.o.p, E, QD, gp.xq, gp.att, gp.tmp, n, s);
+            pm(s, "gemm");
             lora(L.lo, gp.att, gp.tmp, QD, E);
             dbg(gp, "o", gp.tmp, size_t(n) * E, il);
             launch_rms(gp.tmp, L.post_attn, gp.x, gp.x, n, E, c.post_eps, s);
+            pm(s, "norm");
             dbg(gp, "x_attn", gp.x, size_t(n) * E, il);
             launch_rms(gp.x, L.ffn_norm, nullptr, gp.xn, n, E, c.eps, s);
+            pm(s, "norm");
             launch_quant(gp.xn, gp.xq, E, n, s);
+            pm(s, "quant");
             launch_mmvq(L.gate.type, L.gate.p, FF, E, gp.xq, gp.xn, gp.ffg, n, s);
+            pm(s, "gemm");
             launch_mmvq(L.up.type, L.up.p, FF, E, gp.xq, gp.xn, gp.ffu, n, s);
+            pm(s, "gemm");
             lora(L.lg, gp.xn, gp.ffg, E, FF);
             lora(L.lu, gp.xn, gp.ffu, E, FF);
             launch_geglu(gp.ffg, gp.ffu, gp.ffg, static_cast<size_t>(n) * FF, c.gelu, s);
+            pm(s, "elementwise");
             launch_quant(gp.ffg, gp.xq, FF, n, s);
+            pm(s, "quant");
             launch_mmvq(L.down.type, L.down.p, E, FF, gp.xq, gp.ffg, gp.tmp, n, s);
+            pm(s, "gemm");
             lora(L.ld, gp.ffg, gp.tmp, FF, E);
             dbg(gp, "ffn", gp.tmp, size_t(n) * E, il);
             launch_rms(gp.tmp, L.post_ffn, gp.x, gp.x, n, E, c.post_eps, s);
+            pm(s, "norm");
             dbg(gp, "x_ffn", gp.x, size_t(n) * E, il);
             if (c.ple_dim) {
                 const int pd = c.ple_dim;
                 launch_mmvq(L.inp_gate.type, L.inp_gate.p, pd, E, nullptr, gp.x, gp.pg, n, s);
+            pm(s, "gemm");
                 launch_ple_gate(gp.pg, gp.pli, gp.pg, n, pd, pd * nl_ple, P(il), s);
+            pm(s, "elementwise");
                 launch_mmvq(L.proj.type, L.proj.p, E, pd, nullptr, gp.pg, gp.tmp, n, s);
+            pm(s, "gemm");
                 launch_rms(gp.tmp, L.post_norm, gp.x, gp.x, n, E, c.eps, s);
+            pm(s, "norm");
                 launch_scale(gp.x, L.out_scale, static_cast<size_t>(n) * E, s);
+            pm(s, "elementwise");
             }
             if (L.gate_mix) launch_gate_mix(gp.x, gp.xin, L.gate_mix, n, E, s);
             if (trace) {
