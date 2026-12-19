@@ -14,12 +14,13 @@ enum class Arch { Gemma4, Muse };
 
 struct ModelCfg {
     Arch arch = Arch::Gemma4;
-    int n_layers = 0, n_embd = 0, n_head = 0, n_kv = 0, n_vocab = 0, window = 0, ple_dim = 0;
+    int n_layers = 0, n_phys = 0, n_embd = 0, n_head = 0, n_kv = 0, n_vocab = 0, window = 0, ple_dim = 0;
     float eps = 1e-6f, post_eps = 1e-6f, softcap = 0.f, logit_scale = 1.f, attn_scale = 1.f, embed_scale = 1.f;
     bool gelu = true, embed_norm = false, attn_gate = false, v_norm = false;
     float base_full = 1e6f, base_swa = 1e4f;
     std::vector<int> head_dim, n_ff, kv_src;   // kv_src: -1 = the layer owns its cache
     std::vector<char> swa;
+    std::vector<int> phys;                     // looped model: the physical layer behind each virtual layer (empty: identity)
     int max_hd() const { int m = 0; for (int h : head_dim) if (h > m) m = h; return m; }
     int max_ff() const { int m = 0; for (int h : n_ff) if (h > m) m = h; return m; }
     int rope_mode(int il) const { return arch == Arch::Muse ? (swa[il] ? 2 : 0) : 1; }
@@ -33,6 +34,8 @@ struct Options {
     int ctx = 8192;
     int chunk = 256;             // tokens per forward pass
     size_t reserve_mib = 1024;   // VRAM kept free per GPU
+    std::string loop_file;       // looped model: the adapter + gates GGUF made by tools/gemma_loop_pack.py (empty: the plain model)
+    int loop_passes = 0;         // passes to run by default (0: the file's)
 };
 
 class Engine {
@@ -51,7 +54,11 @@ public:
     double last_ms() const;
     int device() const;                 // the first card (pictures are encoded there)
     int rollback_slack() const;         // how many positions the sliding caches can be wound back
-    std::string loop_info() const { return std::string(); }
+    // looped model: passes 1..max_passes() (1 skips the repeated layers); true when the setting changed (the caches then no longer match)
+    bool set_passes(int n);
+    int passes() const;
+    int max_passes() const;
+    std::string loop_info() const;
     std::string describe() const;
     // dump hook: copy the hidden state after each layer of the next forward (host buffers n x n_embd), for debugging against a reference
     void set_trace(std::vector<std::vector<float>>* t);

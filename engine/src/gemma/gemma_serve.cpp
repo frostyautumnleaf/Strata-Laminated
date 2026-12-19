@@ -218,6 +218,7 @@ int run_serve(Engine& E, const std::string& model, const ServeOpts& so) {
             fprintf(stderr, "[vision] %zu picture(s) encoded in %.2f s\n", pr.counts.size(), now_s() - tp);
             q.ids = pr.ids;
         }
+        if (E.max_passes() > 1 && E.set_passes(q.loop_passes)) tok.clear();   // the caches were made by another number of passes
         const int T0 = static_cast<int>(q.ids.size());
         if (T0 == 0) { proto("ERR empty prompt"); continue; }
         if (T0 >= max_ctx) { proto("ERR prompt exceeds context (%d of %d)", T0, max_ctx); continue; }

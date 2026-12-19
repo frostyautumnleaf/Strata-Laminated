@@ -24,6 +24,10 @@ void launch_add(float* x, const float* y, size_t n, cudaStream_t s);
 void launch_scale(float* x, float v, size_t n, cudaStream_t s);
 void launch_sigmoid_mul(float* x, const float* gate, size_t n, cudaStream_t s);
 void launch_softcap(float* x, size_t n, float scale, float cap, cudaStream_t s);
+// y[n][N] += scale * B (A x): the low-rank adapter of a looped model (A: [r][K], B: [N][r], rank <= 64); t: scratch of n * r floats
+void launch_lora(const float* A, const float* B, int r, float scale, const float* x, float* t, float* y, int n, int K, int N, cudaStream_t s);
+// x = xin + g * (x - xin): the gate of a repeated layer
+void launch_gate_mix(float* x, const float* xin, const float* g, int n, int E, cudaStream_t s);
 // PLE: out[t][i] = gelu(g[t][i]) * pli[t][il * pd + i]
 void launch_ple_gate(const float* g, const float* pli, float* out, int n, int pd, int stride, int il, cudaStream_t s);
 

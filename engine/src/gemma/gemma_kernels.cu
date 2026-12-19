@@ -433,6 +433,46 @@ void launch_rms(const float* x, const float* w, const float* add, float* y, int 
     k_rms<<<rows, th, 0, s>>>(x, w, add, y, dim, eps);
 }
 static int blocks_for(size_t n) { size_t b = (n + 255) / 256; return static_cast<int>(b > 4096 ? 4096 : b); }
+// ---- loop: low-rank adapters and the gate of a repeated layer
+__global__ void k_lora_down(const float* A, const float* x, float* t, int K, int r) {
+    const float* xr = x + static_cast<size_t>(blockIdx.x) * K;
+    const float* ar = A + static_cast<size_t>(blockIdx.y) * K;
+    float acc = 0.f;
+    for (int k = threadIdx.x; k < K; k += blockDim.x) acc += xr[k] * ar[k];
+    __shared__ float red[32];
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = acc;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float v = 0.f;
+        for (int i = 0; i < (blockDim.x + 31) / 32; ++i) v += red[i];
+        t[static_cast<size_t>(blockIdx.x) * r + blockIdx.y] = v;
+    }
+}
+__global__ void k_lora_up(const float* B, const float* t, float* y, int N, int r, float scale) {
+    __shared__ float ts[64];
+    const float* tr = t + static_cast<size_t>(blockIdx.x) * r;
+    if (threadIdx.x < r) ts[threadIdx.x] = tr[threadIdx.x];
+    __syncthreads();
+    const int o = blockIdx.y * blockDim.x + threadIdx.x;
+    if (o >= N) return;
+    const float* br = B + static_cast<size_t>(o) * r;
+    float acc = 0.f;
+    for (int j = 0; j < r; ++j) acc += br[j] * ts[j];
+    y[static_cast<size_t>(blockIdx.x) * N + o] += scale * acc;
+}
+__global__ void k_gate_mix(float* x, const float* xin, const float* g, size_t n, int E) {
+    for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += static_cast<size_t>(gridDim.x) * blockDim.x) x[i] = xin[i] + g[i % E] * (x[i] - xin[i]);
+}
+void launch_lora(const float* A, const float* B, int r, float scale, const float* x, float* t, float* y, int n, int K, int N, cudaStream_t s) {
+    k_lora_down<<<dim3(n, r), 128, 0, s>>>(A, x, t, K, r);
+    k_lora_up<<<dim3(n, (N + 127) / 128), 128, 0, s>>>(B, t, y, N, r, scale);
+}
+void launch_gate_mix(float* x, const float* xin, const float* g, int n, int E, cudaStream_t s) {
+    const size_t cnt = static_cast<size_t>(n) * E;
+    k_gate_mix<<<static_cast<int>(std::min<size_t>((cnt + 255) / 256, 4096)), 256, 0, s>>>(x, xin, g, cnt, E);
+}
+
 void launch_geglu(const float* g, const float* u, float* out, size_t n, bool gelu, cudaStream_t s) { k_geglu<<<blocks_for(n), 256, 0, s>>>(g, u, out, n, gelu); }
 void launch_add(float* x, const float* y, size_t n, cudaStream_t s) { k_add<<<blocks_for(n), 256, 0, s>>>(x, y, n); }
 void launch_scale(float* x, float v, size_t n, cudaStream_t s) { k_scale<<<blocks_for(n), 256, 0, s>>>(x, v, n); }

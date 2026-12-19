@@ -72,8 +72,12 @@ namespace {
 
 struct W { void* p = nullptr; int type = 0, N = 0, K = 0; size_t bytes = 0; };
 
+struct Lo { float *A = nullptr, *B = nullptr; int r = 0; float scale = 0.f; };
+
 struct LayerW {
     W q, k, v, o, gate, up, down, agate, inp_gate, proj;
+    Lo lq, lk, lv, lo, lg, lu, ld;       // looped model: adapters
+    float* gate_mix = nullptr;           // looped model: the gate of a repeated layer
     float *attn_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr, *post_attn = nullptr, *ffn_norm = nullptr, *post_ffn = nullptr, *post_norm = nullptr;
     float out_scale = 1.f;
 };
@@ -86,6 +90,7 @@ struct Gpu {
     std::vector<LayerW> L;
     std::vector<KV> kv;                 // indexed by global layer; empty entries for layers that borrow
     std::vector<void*> allocs;
+    float *xin = nullptr, *lt = nullptr;
     float *x = nullptr, *xn = nullptr, *tmp = nullptr, *q = nullptr, *k = nullptr, *v = nullptr, *att = nullptr, *gate = nullptr, *ffg = nullptr, *ffu = nullptr, *pg = nullptr;
     float *pli = nullptr, *tmpw = nullptr, *part = nullptr, *logits = nullptr, *ple_norm = nullptr, *out_norm = nullptr, *f_full = nullptr, *f_swa = nullptr;
     Q81* xq = nullptr; int* pos = nullptr;
@@ -108,6 +113,11 @@ struct Engine::Impl {
     // host scratch
     std::vector<float> ple_host;
     std::vector<int> pos_host;
+    // looped model
+    std::unique_ptr<GgufFile> lf;
+    int core0 = 0, core1 = 0, loop_T = 1, run_T = 1;
+    std::vector<char> is_copy;           // virtual layers that only the second pass uses
+    int P(int il) const { return c.phys.empty() ? il : c.phys[il]; }
 
     bool upload(Gpu& gp, const TensorInfo* t, W& w, std::string& err) {
         if (!t) { err = "tensor missing"; return false; }
@@ -135,12 +145,60 @@ struct Engine::Impl {
         return true;
     }
     const TensorInfo* t(const std::string& n) const { return f->tensor(n); }
-    const TensorInfo* tl(int il, const char* n) const { return f->tensor("blk." + std::to_string(il) + "." + n); }
+    const TensorInfo* tl(int il, const char* n) const { return f->tensor("blk." + std::to_string(P(il)) + "." + n); }
+
+    // expand the physical layer table into the virtual one: layers [core0, core1) are visited loop_T times
+    bool build_virtual(std::string& err) {
+        if (c.arch != Arch::Gemma4) { err = "looped models are supported for Gemma 4 only"; return false; }
+        lf = GgufFile::open(o.loop_file, err);
+        if (!lf) return false;
+        core0 = static_cast<int>(lf->inum("loop.core_start", -1)); core1 = static_cast<int>(lf->inum("loop.core_end", -1));
+        loop_T = static_cast<int>(lf->inum("loop.passes", 2));
+        const int P0 = c.n_layers, w = core1 - core0;
+        if (core0 < 0 || w <= 0 || core1 > P0 || loop_T < 2) { err = "the loop file's core layers are invalid"; return false; }
+        for (int s = 0; s < P0; ++s) if (c.kv_src[s] >= 0 && c.kv_src[s] < core1) { err = "the loop core reaches the layers whose keys are shared"; return false; }
+        std::vector<int> ph;
+        for (int l = 0; l < core1; ++l) ph.push_back(l);
+        for (int r = 1; r < loop_T; ++r) for (int l = core0; l < core1; ++l) ph.push_back(l);
+        for (int l = core1; l < P0; ++l) ph.push_back(l);
+        const ModelCfg b = c;
+        const int V = static_cast<int>(ph.size());
+        c.n_phys = P0; c.phys = ph; c.n_layers = V;
+        c.swa.assign(V, 0); c.head_dim.assign(V, 0); c.n_ff.assign(V, 0); c.kv_src.assign(V, -1);
+        is_copy.assign(V, 0);
+        for (int v = 0; v < V; ++v) {
+            const int p = ph[v];
+            c.swa[v] = b.swa[p]; c.head_dim[v] = b.head_dim[p]; c.n_ff[v] = b.n_ff[p];
+            if (v >= core1 && v < core1 + (loop_T - 1) * w) is_copy[v] = 1;
+            if (b.kv_src[p] >= 0) { for (int u = 0; u < V; ++u) if (ph[u] == b.kv_src[p]) { c.kv_src[v] = u; break; } }
+        }
+        run_T = o.loop_passes > 0 ? std::min(o.loop_passes, loop_T) : loop_T;
+        return true;
+    }
+    bool load_lo(Gpu& gp, int il, const char* mod, int K, int N, Lo& lo, std::string& err) {
+        const std::string base = "blk." + std::to_string(il) + "." + mod + ".weight";
+        const TensorInfo *ta = lf->tensor(base + ".lora_a"), *tb = lf->tensor(base + ".lora_b");
+        if (!ta && !tb) return true;
+        if (!ta || !tb) { err = "loop file: " + base + " has one half of an adapter only"; return false; }
+        const int r = static_cast<int>(ta->ne[1]);
+        if (static_cast<int>(ta->ne[0]) != K || static_cast<int>(tb->ne[1]) != N || static_cast<int>(tb->ne[0]) != r || r > 64) { err = "loop file: adapter shape mismatch on " + base; return false; }
+        std::vector<float> a(static_cast<size_t>(r) * K), bb(static_cast<size_t>(N) * r);
+        dequant_row(ta->type, ta->data, a.size(), a.data());
+        dequant_row(tb->type, tb->data, bb.size(), bb.data());
+        CK(cudaMalloc(&lo.A, a.size() * 4)); CK(cudaMalloc(&lo.B, bb.size() * 4));
+        gp.allocs.push_back(lo.A); gp.allocs.push_back(lo.B);
+        CK(cudaMemcpy(lo.A, a.data(), a.size() * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(lo.B, bb.data(), bb.size() * 4, cudaMemcpyHostToDevice));
+        lo.r = r;
+        lo.scale = static_cast<float>(lf->num("loop.alpha", r)) / r;
+        return true;
+    }
 
     size_t layer_bytes(int il) const {
         size_t b = 0;
+        if (!is_copy.empty() && is_copy[il]) return 0;
         for (const auto& ti : f->tensors()) {
-            const std::string pre = "blk." + std::to_string(il) + ".";
+            const std::string pre = "blk." + std::to_string(P(il)) + ".";
             if (ti.name.compare(0, pre.size(), pre) == 0) b += ti.bytes;
         }
         return b;
@@ -204,6 +262,11 @@ struct Engine::Impl {
         for (int il = gp.l0; il < gp.l1; ++il) {
             LayerW& L = gp.L[il - gp.l0];
             const bool own = c.kv_src[il] < 0;
+            bool shared_w = false;
+            if (!c.phys.empty()) {
+                for (int u = gp.l0; u < il; ++u) if (c.phys[u] == c.phys[il]) { L = gp.L[u - gp.l0]; L.lq = L.lk = L.lv = L.lo = L.lg = L.lu = L.ld = Lo{}; L.gate_mix = nullptr; shared_w = true; break; }
+            }
+            if (!shared_w) {
             if (!upload(gp, tl(il, "attn_q.weight"), L.q, err) || !upload(gp, tl(il, "attn_output.weight"), L.o, err) || !upload(gp, tl(il, "ffn_gate.weight"), L.gate, err) ||
                 !upload(gp, tl(il, "ffn_up.weight"), L.up, err) || !upload(gp, tl(il, "ffn_down.weight"), L.down, err)) { err = "layer " + std::to_string(il) + ": " + err; return false; }
             if (own) {
@@ -220,6 +283,20 @@ struct Engine::Impl {
                 const TensorInfo* s = tl(il, "layer_output_scale.weight");
                 if (s) { float v; dequant_row(s->type, s->data, 1, &v); L.out_scale = v; }
             }
+            }
+            if (lf) {
+                const int E_ = c.n_embd, QD = c.n_head * c.head_dim[il], KD = c.n_kv * c.head_dim[il], FF = c.n_ff[il];
+                if (!load_lo(gp, il, "attn_q", E_, QD, L.lq, err) || !load_lo(gp, il, "attn_output", QD, E_, L.lo, err) || !load_lo(gp, il, "ffn_gate", E_, FF, L.lg, err) ||
+                    !load_lo(gp, il, "ffn_up", E_, FF, L.lu, err) || !load_lo(gp, il, "ffn_down", FF, E_, L.ld, err)) return false;
+                if (own && (!load_lo(gp, il, "attn_k", E_, KD, L.lk, err) || !load_lo(gp, il, "attn_v", E_, KD, L.lv, err))) return false;
+                if (const TensorInfo* gt = lf->tensor("blk." + std::to_string(il) + ".loop_gate.weight")) {
+                    std::vector<float> h(gt->elements());
+                    dequant_row(gt->type, gt->data, h.size(), h.data());
+                    if (static_cast<int>(h.size()) != E_) { err = "loop gate size"; return false; }
+                    CK(cudaMalloc(&L.gate_mix, h.size() * 4)); gp.allocs.push_back(L.gate_mix);
+                    CK(cudaMemcpy(L.gate_mix, h.data(), h.size() * 4, cudaMemcpyHostToDevice));
+                }
+            }
             if (own) {
                 KV& k = gp.kv[il];
                 k.cap = c.swa[il] ? std::min(o.ctx, c.window + std::max(o.chunk, 4096)) : o.ctx;
@@ -231,7 +308,8 @@ struct Engine::Impl {
         const size_t N = static_cast<size_t>(o.chunk);
         const size_t E = static_cast<size_t>(c.n_embd), QH = static_cast<size_t>(c.n_head) * c.max_hd(), KH = static_cast<size_t>(c.n_kv) * c.max_hd(), FF = static_cast<size_t>(c.max_ff());
         const size_t kmax = std::max({E, QH, FF});
-        const size_t PLw = static_cast<size_t>(c.ple_dim) * c.n_layers;
+        const size_t PLw = static_cast<size_t>(c.ple_dim) * (c.phys.empty() ? c.n_layers : c.n_phys);
+        if (lf && (!alloc(gp, gp.xin, N * E, err) || !alloc(gp, gp.lt, N * 64, err))) return false;
         if (!alloc(gp, gp.x, N * E, err) || !alloc(gp, gp.xn, N * E, err) || !alloc(gp, gp.tmp, N * E, err) || !alloc(gp, gp.q, N * QH, err) || !alloc(gp, gp.k, N * KH, err) ||
             !alloc(gp, gp.v, N * KH, err) || !alloc(gp, gp.att, N * QH, err) || !alloc(gp, gp.ffg, N * FF, err) || !alloc(gp, gp.ffu, N * FF, err) ||
             !alloc(gp, gp.xq, N * kmax / 32, err) || !alloc(gp, gp.pos, N, err) || !alloc(gp, gp.part, static_cast<size_t>(c.n_head) * (c.max_hd() + 2) * 512, err)) return false;
@@ -281,8 +359,12 @@ struct Engine::Impl {
     bool run_layers(Gpu& gp, int n, int pos0, std::string& err) {
         const int E = c.n_embd, H = c.n_head, KVH = c.n_kv;
         cudaStream_t s = gp.st;
+        const int nl_ple = c.phys.empty() ? c.n_layers : c.n_phys;
+        auto lora = [&](const Lo& lo, const float* x, float* y, int K, int N) { if (lo.A) launch_lora(lo.A, lo.B, lo.r, lo.scale, x, gp.lt, y, n, K, N, s); };
         for (int il = gp.l0; il < gp.l1; ++il) {
+            if (run_T < loop_T && !is_copy.empty() && is_copy[il]) continue;
             const LayerW& L = gp.L[il - gp.l0];
+            if (L.gate_mix) CKV(cudaMemcpyAsync(gp.xin, gp.x, static_cast<size_t>(n) * E * 4, cudaMemcpyDeviceToDevice, s));
             const int hd = c.head_dim[il], QD = H * hd, KD = KVH * hd, FF = c.n_ff[il];
             const bool own = c.kv_src[il] < 0;
             const int src = own ? il : c.kv_src[il];
@@ -292,13 +374,15 @@ struct Engine::Impl {
             dbg(gp, "attn_norm", gp.xn, size_t(n) * E, il);
             launch_quant(gp.xn, gp.xq, E, n, s);
             launch_mmvq(L.q.type, L.q.p, QD, E, gp.xq, gp.xn, gp.q, n, s);
+            lora(L.lq, gp.xn, gp.q, E, QD);
             dbg(gp, "q", gp.q, size_t(n) * QD, il);
             if (c.attn_gate) launch_mmvq(L.agate.type, L.agate.p, QD, E, gp.xq, gp.xn, gp.gate, n, s);
             launch_qprep(gp.q, n, H, hd, L.q_norm, c.eps, gp.pos, fr, mode, s);
             dbg(gp, "qprep", gp.q, size_t(n) * QD, il);
             if (own) {
                 launch_mmvq(L.k.type, L.k.p, KD, E, gp.xq, gp.xn, gp.k, n, s);
-                if (L.v.p) launch_mmvq(L.v.type, L.v.p, KD, E, gp.xq, gp.xn, gp.v, n, s);
+                lora(L.lk, gp.xn, gp.k, E, KD);
+                if (L.v.p) { launch_mmvq(L.v.type, L.v.p, KD, E, gp.xq, gp.xn, gp.v, n, s); lora(L.lv, gp.xn, gp.v, E, KD); }
                 const float* vsrc = L.v.p ? gp.v : gp.k;
                 // keys are normed and rotated, values only normed (Gemma 4); a layer without attn_v uses the raw keys as values
                 launch_kvstore(gp.k, vsrc, n, KVH, hd, L.k_norm, c.v_norm, c.eps, gp.pos, fr, mode, gp.kv[il].k, gp.kv[il].v, gp.kv[il].cap, s);
@@ -312,6 +396,7 @@ struct Engine::Impl {
             if (c.attn_gate) launch_sigmoid_mul(gp.att, gp.gate, static_cast<size_t>(n) * QD, s);
             launch_quant(gp.att, gp.xq, QD, n, s);
             launch_mmvq(L.o.type, L.o.p, E, QD, gp.xq, gp.att, gp.tmp, n, s);
+            lora(L.lo, gp.att, gp.tmp, QD, E);
             dbg(gp, "o", gp.tmp, size_t(n) * E, il);
             launch_rms(gp.tmp, L.post_attn, gp.x, gp.x, n, E, c.post_eps, s);
             dbg(gp, "x_attn", gp.x, size_t(n) * E, il);
@@ -319,20 +404,24 @@ struct Engine::Impl {
             launch_quant(gp.xn, gp.xq, E, n, s);
             launch_mmvq(L.gate.type, L.gate.p, FF, E, gp.xq, gp.xn, gp.ffg, n, s);
             launch_mmvq(L.up.type, L.up.p, FF, E, gp.xq, gp.xn, gp.ffu, n, s);
+            lora(L.lg, gp.xn, gp.ffg, E, FF);
+            lora(L.lu, gp.xn, gp.ffu, E, FF);
             launch_geglu(gp.ffg, gp.ffu, gp.ffg, static_cast<size_t>(n) * FF, c.gelu, s);
             launch_quant(gp.ffg, gp.xq, FF, n, s);
             launch_mmvq(L.down.type, L.down.p, E, FF, gp.xq, gp.ffg, gp.tmp, n, s);
+            lora(L.ld, gp.ffg, gp.tmp, FF, E);
             dbg(gp, "ffn", gp.tmp, size_t(n) * E, il);
             launch_rms(gp.tmp, L.post_ffn, gp.x, gp.x, n, E, c.post_eps, s);
             dbg(gp, "x_ffn", gp.x, size_t(n) * E, il);
             if (c.ple_dim) {
                 const int pd = c.ple_dim;
                 launch_mmvq(L.inp_gate.type, L.inp_gate.p, pd, E, nullptr, gp.x, gp.pg, n, s);
-                launch_ple_gate(gp.pg, gp.pli, gp.pg, n, pd, pd * c.n_layers, il, s);
+                launch_ple_gate(gp.pg, gp.pli, gp.pg, n, pd, pd * nl_ple, P(il), s);
                 launch_mmvq(L.proj.type, L.proj.p, E, pd, nullptr, gp.pg, gp.tmp, n, s);
                 launch_rms(gp.tmp, L.post_norm, gp.x, gp.x, n, E, c.eps, s);
                 launch_scale(gp.x, L.out_scale, static_cast<size_t>(n) * E, s);
             }
+            if (L.gate_mix) launch_gate_mix(gp.x, gp.xin, L.gate_mix, n, E, s);
             if (trace) {
                 CK(cudaStreamSynchronize(s));
                 std::vector<float> h(static_cast<size_t>(n) * E);
@@ -374,7 +463,7 @@ struct Engine::Impl {
             if (gp.first) {
                 CK(cudaMemcpyAsync(gp.x, emb, static_cast<size_t>(n) * E * 4, cudaMemcpyHostToDevice, gp.st));
                 if (c.ple_dim) {
-                    const int pd = c.ple_dim, nl = c.n_layers, W = pd * nl;
+                    const int pd = c.ple_dim, nl = c.phys.empty() ? c.n_layers : c.n_phys, W = pd * nl;
                     ple_host.resize(static_cast<size_t>(n) * W);
                     const float k = std::sqrt(static_cast<float>(pd));
                     for (int i = 0; i < n; ++i) {
@@ -422,6 +511,22 @@ int Engine::device() const { return p_->g.empty() ? 0 : p_->g[0].dev; }
 int Engine::rollback_slack() const { return std::max(p_->o.chunk, 4096) - 0; }
 std::string Engine::describe() const { return p_->info; }
 void Engine::set_trace(std::vector<std::vector<float>>* t) { p_->trace = t; }
+bool Engine::set_passes(int n) {
+    Impl& p = *p_;
+    if (!p.lf) return false;
+    const int t = std::max(1, std::min(n > 0 ? n : (p.o.loop_passes > 0 ? p.o.loop_passes : p.loop_T), p.loop_T));
+    if (t == p.run_T) return false;
+    p.run_T = t;
+    return true;
+}
+int Engine::passes() const { return p_->lf ? p_->run_T : 1; }
+int Engine::max_passes() const { return p_->lf ? p_->loop_T : 1; }
+std::string Engine::loop_info() const {
+    if (!p_->lf) return std::string();
+    char b[96];
+    snprintf(b, sizeof b, " loop_passes=%d loop_max_passes=%d loop_core=%d-%d", p_->run_T, p_->loop_T, p_->core0, p_->core1 - 1);
+    return b;
+}
 bool Engine::forward(const float* emb, const int* ple_ids, int n, int pos0, float* logits, bool all, std::string& err) { return p_->fwd(emb, ple_ids, n, pos0, logits, all, err); }
 
 bool Engine::embed(const int* ids, int n, float* out, std::string& err) const {
@@ -449,6 +554,8 @@ std::unique_ptr<Engine> Engine::create(const std::string& path, const Options& o
     p.f = GgufFile::open(path, err);
     if (!p.f) return nullptr;
     if (!read_config(*p.f, p.c, err)) return nullptr;
+    p.c.n_phys = p.c.n_layers;
+    if (!o.loop_file.empty() && !p.build_virtual(err)) return nullptr;
     p.tok = p.f->tensor("token_embd.weight");
     if (p.c.ple_dim) {
         p.ple_tab = p.f->tensor("per_layer_token_embd.weight");
