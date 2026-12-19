@@ -34,6 +34,19 @@ Checked against llama.cpp with the same adapter (an Autumn Conditioning computer
 the engine's difference from llama.cpp is 2.06% with the adapter and 1.98% without, and the top five tokens of the last position are identical.
 The `INFO` line says `lora=1`.  Pictures are not touched (the adapter is for the language model).  The vision path of an adapter that was trained with picture rows is the same as without it.
 
+## MTP: multi-token prediction (`--mtp DRAFTER.gguf [--mtp-draft N] [--mtp-min-p P]`)
+
+Gemma 4 E2B/E4B come with a small drafter (`mtp-gemma-4-E4B-it.gguf`, architecture `gemma4-assistant`, 78M parameters: 4 layers of width 256).  It has no keys and values of its own: its sliding layers
+read the cache of the model's last sliding layer and its full layer reads the cache of the last full one (layers 22 and 23 of the E4B), and it is fed the embedding of the last token joined with the model's
+hidden state (after the final norm) of the row before it.  Every guess of a round is made at the same position, as in the reference implementation (llama.cpp's `gemma4-assistant`, read for this, not
+modified).  The engine drafts `--mtp-draft` tokens (default 3), then runs the model once over [last token, guesses] and samples every row with the request's own sampler: each token is a draw from the
+model's own distribution, a guess only decides whether the next row was already computed.  So the text has the model's distribution at any temperature (not an approximation like rejection sampling
+with the drafter's distribution); at temperature 0 the stream is the plain one except where two tokens are within float noise of a tie (a row of 4 and a row of 1 are not summed in exactly the same order):
+checked on 4 prompts of 400 tokens, 2 identical, the others first differ at token 249 and 264 where the top two logits were 0.007 and 0.086 apart.
+It needs the whole model on one card and is refused with `--loop-adapter`.  `GEN ... mtp=0` turns it off for a request, `INFO` says `mtp=1 mtp_draft=N`, `STAT` ends with `mtp_drafted=` `mtp_accepted=`.
+RTX 5070 Ti, E4B Q8_K_XL, 400 generated tokens: plain 91 tok/s; MTP with 2 / 3 / 4 / 6 guesses 137 / 142 / 123 / 110 tok/s (acceptance 52 / 43 / 38 / 25 %), so 3 is the default;
+with the computer-use LoRA loaded (an unmerged adapter costs speed): plain 68, MTP 104-127 tok/s.  Prompt pictures are fine (they are in the cache like any token).
+
 ## Serve side
 
 `serve/gemma_kind.py` (kind, end tokens `<turn|>` 106, `<eos>` 1, `<|tool_response>` 50), `serve/gemma_dialect.py` (thought channel -> reasoning, `<|tool_call>call:NAME{...}<tool_call|>` ->

@@ -38,6 +38,8 @@ struct Options {
     int loop_passes = 0;         // passes to run by default (0: the file's)
     std::string lora_file;       // an ordinary LoRA adapter GGUF (llama.cpp's format, e.g. an Autumn Conditioning adapter.gguf), applied on every pass of every layer
     float lora_scale = 1.f;      // multiplies the adapter's own alpha/rank
+    std::string mtp_file;        // Gemma 4's multi-token-prediction drafter (a `gemma4-assistant` GGUF): a small model that guesses the next tokens from the main model's last hidden state
+    int mtp_draft = 3;           // tokens it guesses per round (the main model then checks them all in one pass)
 };
 
 class Engine {
@@ -50,6 +52,13 @@ public:
     // Run n tokens whose input rows are `emb` (n x n_embd, already scaled as the model wants) at positions pos0.. ; `ple_ids` are the per-layer-embedding
     // token ids (Gemma 4; null for Muse).  When `logits` is not null it receives the logits of the LAST row (n_vocab floats), or of every row when all is true.
     bool forward(const float* emb, const int* ple_ids, int n, int pos0, float* logits, bool all, std::string& err);
+    // forward() that also returns the hidden state after the final norm (what the head reads) of the rows that logits are made for: n x n_embd when `all`, else 1 x n_embd; h_out may be null
+    bool forward_h(const float* emb, const int* ple_ids, int n, int pos0, float* logits, bool all, float* h_out, std::string& err);
+    // multi-token prediction (--mtp): the drafter's guess for the token after `token` (which will be fed at `pos`), given the main model's hidden state `h_in` (n_embd floats) of the row before it.
+    // It reads the main model's KV cache, so every position < pos must be in it.  Gives the guessed token, its probability and the hidden state for the next guess.
+    bool has_mtp() const;
+    int mtp_draft() const;
+    bool mtp_step(int token, const float* h_in, int pos, int* next, float* prob, float* h_next, std::string& err);
     // rows of the embedding table, scaled like the model's input (token ids -> n x n_embd), on the host
     bool embed(const int* ids, int n, float* out, std::string& err) const;
     // timing of the last forward calls, for the self test

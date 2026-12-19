@@ -48,6 +48,9 @@ int main(int argc, char** argv) {
         else if (a == "--loop-adapter" || a == "--loop-file") o.loop_file = next();
         else if (a == "--loop-passes" || a == "--loop") o.loop_passes = std::atoi(next().c_str());
         else if (a == "--lora") o.lora_file = next();
+        else if (a == "--mtp" || a == "--mtp-file") o.mtp_file = next();
+        else if (a == "--mtp-min-p") so.mtp_min_p = static_cast<float>(std::atof(next().c_str()));
+        else if (a == "--mtp-draft") o.mtp_draft = std::max(1, std::min(8, std::atoi(next().c_str())));
         else if (a == "--lora-scale") o.lora_scale = static_cast<float>(std::atof(next().c_str()));
         else if (a == "--serve") serve = true;
         else if (a == "--info") info = true;

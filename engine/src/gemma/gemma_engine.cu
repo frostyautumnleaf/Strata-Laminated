@@ -85,6 +85,19 @@ struct LayerW {
 
 struct KV { __half *k = nullptr, *v = nullptr; int cap = 0; };
 
+// the MTP drafter (gemma4-assistant): 4 layers of width 256 that have no keys and values of their own, they read the main model's caches
+struct DLayer { W q, o, gate, up, down; float *attn_norm = nullptr, *q_norm = nullptr, *post_attn = nullptr, *ffn_norm = nullptr, *post_ffn = nullptr; float out_scale = 1.f; bool swa = false; };
+struct Drafter {
+    int E = 0, Eb = 0, nl = 0, H = 0, KVH = 0, FF = 0, V = 0, hd_swa = 0, hd_full = 0, window = 0, src_swa = -1, src_full = -1;
+    std::vector<DLayer> L;
+    W pre, post, emb;
+    float *out_norm = nullptr, *f_full = nullptr, *f_swa = nullptr;
+    float *xh = nullptr, *x = nullptr, *xn = nullptr, *tmp = nullptr, *q = nullptr, *att = nullptr, *ffg = nullptr, *ffu = nullptr, *logits = nullptr, *hn = nullptr, *part = nullptr;
+    Q81* xq = nullptr;
+    int *pos_q = nullptr, *pos_a = nullptr;
+    std::vector<float> host_logits;
+};
+
 struct Gpu {
     int dev = 0, l0 = 0, l1 = 0;
     cudaStream_t st = nullptr;
@@ -117,6 +130,8 @@ struct Engine::Impl {
     // looped model
     std::unique_ptr<GgufFile> lf;
     std::unique_ptr<GgufFile> af;        // an ordinary LoRA adapter (--lora)
+    std::unique_ptr<GgufFile> mf;        // the MTP drafter (--mtp)
+    std::unique_ptr<Drafter> dr;
     std::set<std::string> lora_left;     // the adapter's tensors nobody has taken yet (all must be applied)
     int core0 = 0, core1 = 0, loop_T = 1, run_T = 1;
     std::vector<char> is_copy;           // virtual layers that only the second pass uses
@@ -381,6 +396,132 @@ struct Engine::Impl {
         return true;
     }
 
+    // ---- MTP drafter
+    bool load_drafter(std::string& err) {
+        mf = GgufFile::open(o.mtp_file, err);
+        if (!mf) { err = "--mtp " + o.mtp_file + ": " + err; return false; }
+        const std::string a = "gemma4-assistant.";
+        if (mf->str("general.architecture") != "gemma4-assistant") { err = "--mtp " + o.mtp_file + " is not a Gemma 4 assistant (drafter) GGUF"; return false; }
+        if (c.arch != Arch::Gemma4) { err = "--mtp is for Gemma 4 models"; return false; }
+        if (!c.phys.empty()) { err = "--mtp cannot be used with a looped model (--loop-adapter)"; return false; }
+        if (g.size() != 1) { err = "--mtp needs the whole model on one card (the drafter reads its caches)"; return false; }
+        auto d = std::make_unique<Drafter>();
+        Gpu& gp = g[0];
+        CK(cudaSetDevice(gp.dev));
+        d->E = static_cast<int>(mf->inum(a + "embedding_length", 0));
+        d->Eb = static_cast<int>(mf->inum(a + "embedding_length_out", 0));
+        d->nl = static_cast<int>(mf->inum(a + "block_count", 0));
+        d->H = static_cast<int>(mf->inum(a + "attention.head_count", 0));
+        d->KVH = static_cast<int>(mf->inum(a + "attention.head_count_kv", 0));
+        d->FF = static_cast<int>(mf->inum(a + "feed_forward_length", 0));
+        d->hd_full = static_cast<int>(mf->inum(a + "attention.key_length", 0));
+        d->hd_swa = static_cast<int>(mf->inum(a + "attention.key_length_swa", 0));
+        d->window = static_cast<int>(mf->inum(a + "attention.sliding_window", 0));
+        const std::vector<double>* pat = mf->arr(a + "attention.sliding_window_pattern");
+        if (d->E <= 0 || d->nl <= 0 || d->H <= 0 || d->KVH <= 0 || d->FF <= 0 || d->hd_full <= 0 || d->hd_swa <= 0 || !pat || static_cast<int>(pat->size()) != d->nl) { err = "--mtp: the drafter file lacks its shape"; return false; }
+        const int NL = c.n_layers;
+        d->V = c.n_vocab;
+        if (d->Eb != c.n_embd || d->KVH != c.n_kv || d->window != c.window) { err = "--mtp: this drafter was made for another model (widths or cache shape differ)"; return false; }
+        const int s_swa = NL - 2, s_full = NL - 1;
+        if (!c.swa[s_swa] || c.swa[s_full] || c.head_dim[s_swa] != d->hd_swa || c.head_dim[s_full] != d->hd_full) { err = "--mtp: the model's last layers do not have the cache shapes the drafter reads"; return false; }
+        d->src_swa = c.kv_src[s_swa] >= 0 ? c.kv_src[s_swa] : s_swa;
+        d->src_full = c.kv_src[s_full] >= 0 ? c.kv_src[s_full] : s_full;
+        auto T = [&](const std::string& n) -> const TensorInfo* { return mf->tensor(n); };
+        d->L.resize(static_cast<size_t>(d->nl));
+        for (int i = 0; i < d->nl; ++i) {
+            DLayer& l = d->L[static_cast<size_t>(i)];
+            const std::string b = "blk." + std::to_string(i) + ".";
+            l.swa = (*pat)[static_cast<size_t>(i)] != 0;
+            if (!upload(gp, T(b + "attn_q.weight"), l.q, err) || !upload(gp, T(b + "attn_output.weight"), l.o, err) || !upload(gp, T(b + "ffn_gate.weight"), l.gate, err) ||
+                !upload(gp, T(b + "ffn_up.weight"), l.up, err) || !upload(gp, T(b + "ffn_down.weight"), l.down, err)) { err = "--mtp layer " + std::to_string(i) + ": " + err; return false; }
+            if (!upload_f32(gp, T(b + "attn_norm.weight"), l.attn_norm, err) || !upload_f32(gp, T(b + "attn_q_norm.weight"), l.q_norm, err) || !upload_f32(gp, T(b + "post_attention_norm.weight"), l.post_attn, err) ||
+                !upload_f32(gp, T(b + "ffn_norm.weight"), l.ffn_norm, err) || !upload_f32(gp, T(b + "post_ffw_norm.weight"), l.post_ffn, err)) { err = "--mtp layer " + std::to_string(i) + ": " + err; return false; }
+            if (const TensorInfo* sc = T(b + "layer_output_scale.weight")) { float v; dequant_row(sc->type, sc->data, 1, &v); l.out_scale = v; }
+            const int hd = l.swa ? d->hd_swa : d->hd_full;
+            if (l.q.N != d->H * hd || l.q.K != d->E || l.o.K != d->H * hd || l.o.N != d->E || l.gate.N != d->FF) { err = "--mtp layer " + std::to_string(i) + ": the weights do not have the expected shape"; return false; }
+        }
+        if (!upload(gp, T("nextn.pre_projection.weight"), d->pre, err) || !upload(gp, T("nextn.post_projection.weight"), d->post, err) || !upload(gp, T("token_embd.weight"), d->emb, err) ||
+            !upload_f32(gp, T("output_norm.weight"), d->out_norm, err)) { err = std::string("--mtp: ") + err; return false; }
+        if (d->pre.K != 2 * d->Eb || d->pre.N != d->E || d->post.K != d->E || d->post.N != d->Eb || d->emb.K != d->E || d->emb.N != d->V) { err = "--mtp: the projections do not have the expected shape"; return false; }
+        // rope tables: full layers use the drafter's own factors, sliding ones none
+        std::vector<float> fac;
+        if (const TensorInfo* rf = T("rope_freqs.weight")) { fac.resize(rf->elements()); dequant_row(rf->type, rf->data, rf->elements(), fac.data()); }
+        auto table = [&](float base, int hd, const std::vector<float>* factors, float*& dst) {
+            std::vector<float> h(static_cast<size_t>(hd / 2));
+            for (int i = 0; i < hd / 2; ++i) {
+                h[i] = std::pow(base, -2.0f * i / hd);
+                if (factors && i < static_cast<int>(factors->size()) && (*factors)[i] != 0.f) h[i] /= (*factors)[i];
+            }
+            CK(cudaMalloc(&dst, h.size() * 4));
+            gp.allocs.push_back(dst);
+            CK(cudaMemcpy(dst, h.data(), h.size() * 4, cudaMemcpyHostToDevice));
+            return true;
+        };
+        if (!table(static_cast<float>(mf->num(a + "rope.freq_base", c.base_full)), d->hd_full, fac.empty() ? nullptr : &fac, d->f_full)) return false;
+        if (!table(static_cast<float>(mf->num(a + "rope.freq_base_swa", c.base_swa)), d->hd_swa, nullptr, d->f_swa)) return false;
+        const size_t QH = static_cast<size_t>(d->H) * std::max(d->hd_swa, d->hd_full);
+        if (!alloc(gp, d->xh, 2 * static_cast<size_t>(d->Eb), err) || !alloc(gp, d->x, d->E, err) || !alloc(gp, d->xn, std::max(d->E, 1), err) || !alloc(gp, d->tmp, d->E, err) ||
+            !alloc(gp, d->q, QH, err) || !alloc(gp, d->att, QH, err) || !alloc(gp, d->ffg, d->FF, err) || !alloc(gp, d->ffu, d->FF, err) || !alloc(gp, d->logits, d->V, err) ||
+            !alloc(gp, d->hn, d->Eb, err) || !alloc(gp, d->part, static_cast<size_t>(d->H) * (std::max(d->hd_swa, d->hd_full) + 2) * 512, err) ||
+            !alloc(gp, d->xq, static_cast<size_t>(2 * d->Eb / 32 + 8), err) || !alloc(gp, d->pos_q, 1, err) || !alloc(gp, d->pos_a, 1, err)) return false;
+        d->host_logits.resize(static_cast<size_t>(d->V));
+        dr = std::move(d);
+        return true;
+    }
+    bool mtp_run(const float* xh, int pos, int* next, float* prob, float* h_next, std::string& err) {
+        Drafter& d = *dr;
+        Gpu& gp = g[0];
+        cudaStream_t s = gp.st;
+        CK(cudaSetDevice(gp.dev));
+        const int E = d.E;
+        int ps[2] = {pos, pos - 1};   // rope at the position the token will have; attention over what the cache holds, which is everything before it
+        CK(cudaMemcpyAsync(d.xh, xh, 2 * static_cast<size_t>(d.Eb) * 4, cudaMemcpyHostToDevice, s));
+        CK(cudaMemcpyAsync(d.pos_q, &ps[0], 4, cudaMemcpyHostToDevice, s));
+        CK(cudaMemcpyAsync(d.pos_a, &ps[1], 4, cudaMemcpyHostToDevice, s));
+        launch_quant(d.xh, d.xq, 2 * d.Eb, 1, s);
+        launch_mmvq(d.pre.type, d.pre.p, E, 2 * d.Eb, d.xq, d.xh, d.x, 1, s);
+        for (int i = 0; i < d.nl; ++i) {
+            const DLayer& l = d.L[static_cast<size_t>(i)];
+            const int hd = l.swa ? d.hd_swa : d.hd_full, QD = d.H * hd;
+            launch_rms(d.x, l.attn_norm, nullptr, d.xn, 1, E, c.eps, s);
+            launch_quant(d.xn, d.xq, E, 1, s);
+            launch_mmvq(l.q.type, l.q.p, QD, E, d.xq, d.xn, d.q, 1, s);
+            launch_qprep(d.q, 1, d.H, hd, l.q_norm, c.eps, d.pos_q, l.swa ? d.f_swa : d.f_full, 1, s);
+            const KV& kv = gp.kv[l.swa ? d.src_swa : d.src_full];
+            const int keys = l.swa ? std::min(d.window, pos) : pos;
+            const int nsplit = std::max(1, std::min(32, (keys + 127) / 128));
+            launch_attention(d.q, kv.k, kv.v, d.att, d.part, 1, d.H, d.KVH, hd, kv.cap, l.swa ? d.window - 1 : 0, 1.0f, d.pos_a, nsplit, s);
+            launch_quant(d.att, d.xq, QD, 1, s);
+            launch_mmvq(l.o.type, l.o.p, E, QD, d.xq, d.att, d.tmp, 1, s);
+            launch_rms(d.tmp, l.post_attn, d.x, d.x, 1, E, c.eps, s);
+            launch_rms(d.x, l.ffn_norm, nullptr, d.xn, 1, E, c.eps, s);
+            launch_quant(d.xn, d.xq, E, 1, s);
+            launch_mmvq(l.gate.type, l.gate.p, d.FF, E, d.xq, d.xn, d.ffg, 1, s);
+            launch_mmvq(l.up.type, l.up.p, d.FF, E, d.xq, d.xn, d.ffu, 1, s);
+            launch_geglu(d.ffg, d.ffu, d.ffg, static_cast<size_t>(d.FF), c.gelu, s);
+            launch_quant(d.ffg, d.xq, d.FF, 1, s);
+            launch_mmvq(l.down.type, l.down.p, E, d.FF, d.xq, d.ffg, d.tmp, 1, s);
+            launch_rms(d.tmp, l.post_ffn, d.x, d.x, 1, E, c.eps, s);
+            launch_scale(d.x, l.out_scale, static_cast<size_t>(E), s);
+        }
+        launch_rms(d.x, d.out_norm, nullptr, d.xn, 1, E, c.eps, s);
+        launch_quant(d.xn, d.xq, E, 1, s);
+        launch_mmvq(d.emb.type, d.emb.p, d.V, E, d.xq, d.xn, d.logits, 1, s);
+        launch_mmvq(d.post.type, d.post.p, d.Eb, E, d.xq, d.xn, d.hn, 1, s);
+        CK(cudaMemcpyAsync(d.host_logits.data(), d.logits, static_cast<size_t>(d.V) * 4, cudaMemcpyDeviceToHost, s));
+        CK(cudaMemcpyAsync(h_next, d.hn, static_cast<size_t>(d.Eb) * 4, cudaMemcpyDeviceToHost, s));
+        CK(cudaStreamSynchronize(s));
+        CK(cudaGetLastError());
+        int best = 0;
+        for (int i = 1; i < d.V; ++i) if (d.host_logits[i] > d.host_logits[best]) best = i;
+        double z = 0;
+        const float m = d.host_logits[best];
+        for (int i = 0; i < d.V; ++i) z += std::exp(static_cast<double>(d.host_logits[i]) - m);
+        *next = best;
+        *prob = static_cast<float>(1.0 / z);
+        return true;
+    }
+
     void dbg(Gpu& gp, const char* what, const float* p, size_t cnt, int il) {
         static const bool on = getenv("GEMMA_DEBUG") != nullptr;
         if (!on || il != 0) return;
@@ -470,13 +611,14 @@ struct Engine::Impl {
         return true;
     }
 
-    bool head(Gpu& gp, int n, bool all, float* out, std::string& err) {
+    bool head(Gpu& gp, int n, bool all, float* out, float* h_out, std::string& err) {
         cudaStream_t s = gp.st;
         const int E = c.n_embd, V = c.n_vocab;
         const int first = all ? 0 : n - 1;
         for (int r0 = first; r0 < n; r0 += MAX_COLS) {
             const int m = std::min(MAX_COLS, n - r0);
             launch_rms(gp.x + static_cast<size_t>(r0) * E, gp.out_norm, nullptr, gp.xn, m, E, c.eps, s);
+            if (h_out) CK(cudaMemcpyAsync(h_out + static_cast<size_t>(r0 - first) * E, gp.xn, static_cast<size_t>(m) * E * 4, cudaMemcpyDeviceToHost, s));
             launch_quant(gp.xn, gp.xq, E, m, s);
             launch_mmvq(gp.head.type, gp.head.p, V, E, gp.xq, gp.xn, gp.logits, m, s);
             launch_softcap(gp.logits, static_cast<size_t>(m) * V, c.logit_scale, c.softcap, s);
@@ -486,7 +628,7 @@ struct Engine::Impl {
         return true;
     }
 
-    bool fwd(const float* emb, const int* ple_ids, int n, int pos0, float* logits, bool all, std::string& err) {
+    bool fwd(const float* emb, const int* ple_ids, int n, int pos0, float* logits, bool all, float* h_out, std::string& err) {
         if (n <= 0 || n > o.chunk) { err = "a forward pass takes 1.." + std::to_string(o.chunk) + " tokens"; return false; }
         if (pos0 + n > o.ctx) { err = "the context (" + std::to_string(o.ctx) + " tokens) is full"; return false; }
         const auto t0 = std::chrono::steady_clock::now();
@@ -522,7 +664,7 @@ struct Engine::Impl {
                 CK(cudaMemcpyPeerAsync(gp.x, gp.dev, pv.x, pv.dev, static_cast<size_t>(n) * E * 4, gp.st));
             }
             if (!run_layers(gp, n, pos0, err)) return false;
-            if (gp.last && logits) { if (!head(gp, n, all, logits, err)) return false; }
+            if (gp.last && logits) { if (!head(gp, n, all, logits, h_out, err)) return false; }
         }
         for (auto& gp : g) { CK(cudaSetDevice(gp.dev)); CK(cudaStreamSynchronize(gp.st)); }
         CK(cudaGetLastError());
@@ -566,9 +708,22 @@ std::string Engine::loop_info() const {
         out = b;
     }
     if (p_->af) out += " lora=1";
+    if (p_->dr) out += " mtp=1 mtp_draft=" + std::to_string(p_->o.mtp_draft);
     return out;
 }
-bool Engine::forward(const float* emb, const int* ple_ids, int n, int pos0, float* logits, bool all, std::string& err) { return p_->fwd(emb, ple_ids, n, pos0, logits, all, err); }
+bool Engine::forward(const float* emb, const int* ple_ids, int n, int pos0, float* logits, bool all, std::string& err) { return p_->fwd(emb, ple_ids, n, pos0, logits, all, nullptr, err); }
+bool Engine::forward_h(const float* emb, const int* ple_ids, int n, int pos0, float* logits, bool all, float* h_out, std::string& err) { return p_->fwd(emb, ple_ids, n, pos0, logits, all, h_out, err); }
+bool Engine::has_mtp() const { return p_->dr != nullptr; }
+int Engine::mtp_draft() const { return p_->o.mtp_draft; }
+bool Engine::mtp_step(int token, const float* h_in, int pos, int* next, float* prob, float* h_next, std::string& err) {
+    if (!p_->dr) { err = "no MTP drafter loaded (--mtp)"; return false; }
+    if (pos < 1) { err = "mtp_step: nothing in the cache to read yet"; return false; }
+    const int Eb = p_->dr->Eb;
+    std::vector<float> xh(2 * static_cast<size_t>(Eb));
+    if (!embed(&token, 1, xh.data(), err)) return false;
+    std::memcpy(xh.data() + Eb, h_in, static_cast<size_t>(Eb) * 4);
+    return p_->mtp_run(xh.data(), pos, next, prob, h_next, err);
+}
 
 bool Engine::embed(const int* ids, int n, float* out, std::string& err) const {
     const ModelCfg& c = p_->c;
@@ -623,6 +778,7 @@ std::unique_ptr<Engine> Engine::create(const std::string& path, const Options& o
         snprintf(b, sizeof b, "%sgpu%d:layers_%d-%d", p.info.empty() ? "" : ",", gp.dev, gp.l0, gp.l1 - 1);
         p.info += b;
     }
+    if (!o.mtp_file.empty() && !p.load_drafter(err)) return nullptr;
     if (!p.lora_left.empty()) {
         err = "--lora: " + std::to_string(p.lora_left.size()) + " tensor(s) of the adapter fit nothing in this model (first: " + *p.lora_left.begin() + "); the engine applies attention and feed-forward adapters only";
         return nullptr;

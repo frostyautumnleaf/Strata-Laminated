@@ -9,7 +9,8 @@ server that is true of Ling's protocol (`ling32_engine`: no logprobs, no penalti
     INFO engine=strata-gemma-serve-0 arch=gemma4|muse-glimmer backend=cuda model=F layers=N vocab=N chunk=N session_reuse=1 images=0|1 placement=gpu0:layers_0-41 [loop_passes=N loop_adapter=F]
     READY <max_ctx> stop
     GEN <max_new> [temperature= top_p= top_k= seed= image=<path>... loop_passes=N] id,id,...
-    (the INFO line also says `lora=1` when the engine was started with `--lora ADAPTER.gguf`)
+    (the INFO line also says `lora=1` when the engine was started with `--lora ADAPTER.gguf`, and `mtp=1 mtp_draft=N` with `--mtp DRAFTER.gguf`; STAT then ends with mtp_drafted= mtp_accepted=;
+     `mtp=0` in GEN turns the drafter off for that request)
 
 Pictures (Gemma 4 only, `--mmproj FILE`): the prompt holds the template's `<|image|>` (258880) once per picture; the engine reads the file, resizes it to a multiple of 48 pixels,
 encodes it and expands the placeholder to `<|image>` + N x `<|image|>` + `<image|>`.
@@ -32,7 +33,7 @@ IMAGE_TEXT = "<|image|>"
 REFUSED = {k: v.replace("Ling-3.2-Air", "Gemma") for k, v in ling32_kind.REFUSED.items()}
 NO_IMAGES_NOTE = "Gemma: no projector file (--mmproj) is in the arguments, so this engine starts without pictures"
 NO_IMAGES_REPLY = "this Gemma engine was started without its picture projector (--mmproj); send the text of the picture"
-STAT_KEYS = ling32_kind.STAT_KEYS + ("loop_passes", "loop_gain")
+STAT_KEYS = ling32_kind.STAT_KEYS + ("loop_passes", "loop_gain", "mtp_drafted", "mtp_accepted")
 READY_WINDOW_S = 600.0
 encode_path = ling32_kind.encode_path
 parse_info = ling32_kind.parse_info
@@ -98,7 +99,7 @@ def literal_tags(tokenizer) -> list[str]:
 
 
 def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> list[str]:
-    """The arguments of a start: the config's own, over them what the person set by hand.  `--mmproj` stays only when its file is there; `--loop-adapter` and `--lora` likewise."""
+    """The arguments of a start: the config's own, over them what the person set by hand.  `--mmproj` stays only when its file is there; `--loop-adapter`, `--lora` and `--mtp` likewise."""
     from strata_control import user_args
     args = list(cfg["args"])
     mine = user_args.capture(cfg)
@@ -107,7 +108,7 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     out, i = [], 0
     while i < len(args):
         a = str(args[i])
-        if a in ("--mmproj", "--loop-adapter", "--lora") and i + 1 < len(args) and not Path(str(args[i + 1])).is_file():
+        if a in ("--mmproj", "--loop-adapter", "--lora", "--mtp") and i + 1 < len(args) and not Path(str(args[i + 1])).is_file():
             if announce:
                 print(f"[strata] Gemma: {a} {args[i + 1]} is not there, so this engine starts without it", flush=True)
             i += 2
@@ -148,7 +149,7 @@ def stats_view(info, last, stat, totals=None, args=None) -> dict:
     stat = stat or {}
     info = info or {}
     return {"placement": info.get("placement"), "images": None if info.get("images") is None else str(info.get("images")) == "1",
-            "loop_passes": info.get("loop_passes"),
+            "loop_passes": info.get("loop_passes"), "lora": None if info.get("lora") is None else str(info.get("lora")) == "1", "mtp": None if info.get("mtp") is None else str(info.get("mtp")) == "1",
             "last_request": {"decode_tok_s": stat.get("decode_tps"), "prefill_tok_s": stat.get("prefill_tps")}}
 
 

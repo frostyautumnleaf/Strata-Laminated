@@ -134,9 +134,14 @@ class KindTest(unittest.TestCase):
         self.assertEqual(K.engine_args(cfg, announce=False), ["--model", "/m/g.gguf", "--ctx", "8192"])
         cfg = {"arch": "gemma4", "args": ["--model", "/m/g.gguf", "--lora", "/nonexistent/adapter.gguf", "--lora-scale", "0.5", "--loop-adapter", "/nonexistent/l.gguf"]}
         self.assertEqual(K.engine_args(cfg, announce=False), ["--model", "/m/g.gguf", "--lora-scale", "0.5"])
+        cfg = {"arch": "gemma4", "args": ["--model", "/m/g.gguf", "--mtp", "/nonexistent/mtp.gguf", "--mtp-draft", "3"]}
+        self.assertEqual(K.engine_args(cfg, announce=False), ["--model", "/m/g.gguf", "--mtp-draft", "3"])
         here = os.path.abspath(__file__)
         cfg = {"arch": "gemma4", "args": ["--model", "/m/g.gguf", "--lora", here]}
         self.assertEqual(K.engine_args(cfg, announce=False), ["--model", "/m/g.gguf", "--lora", here])
+
+    def test_stat_mtp(self):
+        self.assertEqual(K.parse_stat("STAT decode_tps=150.5 prefill_tps=900 mtp_drafted=81 mtp_accepted=38"), {"decode_tps": 150.5, "prefill_tps": 900.0, "mtp_drafted": 81.0, "mtp_accepted": 38.0})
 
     def test_stat(self):
         self.assertEqual(K.parse_stat("STAT decode_tps=95.2 prefill_tps=878 loop_passes=2"), {"decode_tps": 95.2, "prefill_tps": 878.0, "loop_passes": 2.0})
