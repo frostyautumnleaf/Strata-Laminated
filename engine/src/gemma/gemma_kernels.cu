@@ -1,4 +1,8 @@
 #include "gemma_kernels.cuh"
+#include "gemma_gemm.hpp"
+#include <vector>
+#include <cstdlib>
+#include <cmath>
 #include "gemma_gguf.hpp"
 
 #include <cuda_fp16.h>
@@ -407,7 +411,38 @@ __global__ void k_att_comb(const float* __restrict__ part, float* __restrict__ o
 
 void launch_quant(const float* x, Q81* y, int K, int n, cudaStream_t s) { k_quant<<<dim3(K / 32, n), 32, 0, s>>>(x, y, K, n); }
 
+static void mmvq_kernels(int type, const void* W, int N, int K, const Q81* xq, const float* xf, float* out, int ncols, cudaStream_t s);
+
 void launch_mmvq(int type, const void* W, int N, int K, const Q81* xq, const float* xf, float* out, int ncols, cudaStream_t s) {
+    if (launch_gemm(type, W, N, K, xf, out, ncols, s)) {
+        static const bool check = std::getenv("GEMMA_GEMM_CHECK") != nullptr;
+        static int shown = 0;
+        if (check && shown < 4000) {   // debugging: the same product through the quantized kernels, relative difference
+            float* ref = nullptr;
+            const size_t cnt = static_cast<size_t>(ncols) * N;
+            if (cudaMalloc(&ref, cnt * 4) == cudaSuccess) {
+                // the quantized kernels want the Q8_1 activations; make them here when the caller has none
+                Q81* q = nullptr;
+                if (!xq && cudaMalloc(&q, static_cast<size_t>(ncols) * (K / 32) * sizeof(Q81)) == cudaSuccess) { launch_quant(xf, q, K, ncols, s); xq = q; }
+                mmvq_kernels(type, W, N, K, xq, xf, ref, ncols, s);
+                std::vector<float> a(cnt), b(cnt);
+                cudaStreamSynchronize(s);
+                cudaMemcpy(a.data(), out, cnt * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpy(b.data(), ref, cnt * 4, cudaMemcpyDeviceToHost);
+                double d = 0, r = 0;
+                for (size_t i = 0; i < cnt; ++i) { d += (a[i] - b[i]) * double(a[i] - b[i]); r += double(b[i]) * b[i]; }
+                fprintf(stderr, "gemm-check type=%d N=%d K=%d cols=%d rel_diff=%.3e\n", type, N, K, ncols, std::sqrt(d / std::max(r, 1e-30)));
+                ++shown;
+                cudaFree(ref);
+                if (q) cudaFree(q);
+            }
+        }
+        return;
+    }
+    mmvq_kernels(type, W, N, K, xq, xf, out, ncols, s);
+}
+
+static void mmvq_kernels(int type, const void* W, int N, int K, const Q81* xq, const float* xf, float* out, int ncols, cudaStream_t s) {
     for (int c0 = 0; c0 < ncols; c0 += MAX_COLS) {
         const int nc = ncols - c0 < MAX_COLS ? ncols - c0 : MAX_COLS;
         const Q81* q = xq ? xq + static_cast<size_t>(c0) * (K / 32) : nullptr;

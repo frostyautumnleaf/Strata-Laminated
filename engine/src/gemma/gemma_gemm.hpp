@@ -1,0 +1,18 @@
+// src/gemma/gemma_gemm.hpp - tensor-core matrix products for big batches (see gemma_gemm.cu)
+#pragma once
+#include <cstddef>
+#include <cuda_runtime.h>
+
+namespace strata::gemma {
+
+constexpr int GEMM_MIN_COLS = 32;                          // fewer columns: the quantized mat-vec kernels are as fast
+constexpr size_t GEMM_MAX_WEIGHT_ELEMS = size_t(96) << 20;  // the half-precision copy of one weight matrix (the 262144-row head is left to the mat-vec kernels)
+
+// out[c * N + row] = sum_k W[row][k] * x[c][k] for c < ncols; false when this path does not take the call (the caller then uses launch_mmvq's kernels).
+// Set GEMMA_NO_GEMM=1 to turn it off.
+bool launch_gemm(int type, const void* W, int N, int K, const float* xf, float* out, int ncols, cudaStream_t s);
+bool gemm_available();
+// the cuBLAS handle (a cublasHandle_t) bound to this stream, created on first use; nullptr when cuBLAS cannot start
+void* gemm_handle(cudaStream_t s);
+
+}  // namespace strata::gemma

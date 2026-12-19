@@ -2,10 +2,13 @@
 
 #include "gemma_gguf.hpp"
 #include "gemma_kernels.cuh"
+#include "gemma_gemm.hpp"
+#include <cublas_v2.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <cuda_runtime.h>
 #include <map>
@@ -79,6 +82,41 @@ float cubic(float x) {   // Catmull-Rom
     return 0.f;
 }
 // separable bicubic resize with the filter widened when shrinking
+// attention on the tensor cores: q/k/v fp32 [N][E] -> fp16
+__global__ void k_to_half3(const float* a, const float* b, const float* c, __half* ha, __half* hb, __half* hc, size_t n) {
+    for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += static_cast<size_t>(gridDim.x) * blockDim.x) {
+        ha[i] = __float2half(a[i]); hb[i] = __float2half(b[i]); hc[i] = __float2half(c[i]);
+    }
+}
+// rows of S (fp32, length N): P = exp(S - max) as fp16 (largest entry 1), rs = the row sum
+__global__ void k_softmax_rows(const float* __restrict__ S, __half* __restrict__ P, float* __restrict__ rs, int N) {
+    const size_t row = blockIdx.x;
+    const float* sr = S + row * N;
+    __half* pr = P + row * N;
+    float m = -INFINITY;
+    for (int j = threadIdx.x; j < N; j += blockDim.x) m = fmaxf(m, sr[j]);
+    __shared__ float red[32];
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = m;
+    __syncthreads();
+    float M = -INFINITY;
+    for (int i = 0; i < static_cast<int>(blockDim.x) / 32; ++i) M = fmaxf(M, red[i]);
+    __syncthreads();
+    float sum = 0.f;
+    for (int j = threadIdx.x; j < N; j += blockDim.x) { const float e = expf(sr[j] - M); sum += e; pr[j] = __float2half(e); }
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = sum;
+    __syncthreads();
+    if (threadIdx.x == 0) { float t = 0.f; for (int i = 0; i < static_cast<int>(blockDim.x) / 32; ++i) t += red[i]; rs[row] = t; }
+}
+// o[(i0 + i) * E + h * hd + d] /= rs[h * bq + i]
+__global__ void k_div_rows(float* o, const float* rs, int bq, int heads, int hd, int E) {
+    const int i = blockIdx.x, h = blockIdx.y;
+    const float r = 1.f / rs[static_cast<size_t>(h) * bq + i];
+    float* p = o + static_cast<size_t>(i) * E + h * hd;
+    for (int d = threadIdx.x; d < hd; d += blockDim.x) p[d] *= r;
+}
+
 void resize_rgb(const std::vector<uint8_t>& src, int sw, int sh, std::vector<uint8_t>& dst, int dw, int dh) {
     auto axis = [](int in, int out, std::vector<std::vector<std::pair<int, float>>>& taps) {
         taps.assign(static_cast<size_t>(out), {});
@@ -132,6 +170,17 @@ struct VisionEncoder::Impl {
         if (!t) { err = "mmproj tensor missing"; return false; }
         if (!type_supported(t->type)) { err = "mmproj tensor " + t->name + " has an unsupported type"; return false; }
         w.type = t->type; w.K = static_cast<int>(t->ne[0]); w.N = static_cast<int>(t->rows());
+        if (t->type == T_BF16 && gemm_available()) {   // the tensor-core product wants half precision: convert once instead of on every picture
+            std::vector<float> fl(t->elements());
+            dequant_row(t->type, t->data, t->elements(), fl.data());
+            std::vector<__half> hh(fl.size());
+            for (size_t i = 0; i < fl.size(); ++i) hh[i] = __float2half(fl[i]);
+            w.type = T_F16;
+            CK(cudaMalloc(&w.p, hh.size() * 2));
+            allocs.push_back(w.p);
+            CK(cudaMemcpy(w.p, hh.data(), hh.size() * 2, cudaMemcpyHostToDevice));
+            return true;
+        }
         CK(cudaMalloc(&w.p, t->bytes));
         allocs.push_back(w.p);
         CK(cudaMemcpy(w.p, t->data, t->bytes, cudaMemcpyHostToDevice));
@@ -229,6 +278,46 @@ struct VisionEncoder::Impl {
         return true;
     }
 
+    // scratch of the tensor-core attention, kept between pictures
+    void* tc_buf = nullptr; size_t tc_cap = 0;
+    // bidirectional attention of one picture (no mask, scale 1) with batched half-precision products and a fp32 softmax; false: use the scalar kernel
+    bool attention_tc(const float* q, const float* k, const float* v, float* o, int N) {
+        static const bool off = std::getenv("GEMMA_VIS_OLD") != nullptr;
+        if (off || !gemm_available() || hd != 64) return false;
+        cublasHandle_t h = static_cast<cublasHandle_t>(gemm_handle(st));
+        if (!h) return false;
+        const size_t E = static_cast<size_t>(embd), NE = static_cast<size_t>(N) * E;
+        const size_t budget = size_t(64) << 20;                                          // score elements per chunk
+        const int bq = static_cast<int>(std::max<size_t>(32, std::min<size_t>(N, budget / (static_cast<size_t>(heads) * N))));
+        const size_t selems = static_cast<size_t>(heads) * bq * N;
+        const size_t need = 3 * NE * 2 + selems * 4 + selems * 2 + static_cast<size_t>(heads) * bq * 4;
+        if (need > tc_cap) {
+            if (tc_buf) cudaFree(tc_buf);
+            tc_buf = nullptr; tc_cap = 0;
+            if (cudaMalloc(&tc_buf, need) != cudaSuccess) { cudaGetLastError(); return false; }
+            tc_cap = need;
+        }
+        char* b = static_cast<char*>(tc_buf);
+        __half *qh = reinterpret_cast<__half*>(b), *kh = qh + NE, *vh = kh + NE;
+        float* S = reinterpret_cast<float*>(vh + NE);
+        __half* P = reinterpret_cast<__half*>(S + selems);
+        float* rs = reinterpret_cast<float*>(P + selems);
+        k_to_half3<<<4096, 256, 0, st>>>(q, k, v, qh, kh, vh, NE);
+        const float one = 1.f, zero = 0.f;
+        for (int i0 = 0; i0 < N; i0 += bq) {
+            const int nb = std::min(bq, N - i0);
+            // S_h[i][j] = sum_d q[i0 + i][h*hd + d] * k[j][h*hd + d]   (column-major N x nb, ldc N)
+            if (cublasGemmStridedBatchedEx(h, CUBLAS_OP_T, CUBLAS_OP_N, N, nb, hd, &one, kh, CUDA_R_16F, static_cast<int>(E), hd, qh + static_cast<size_t>(i0) * E, CUDA_R_16F, static_cast<int>(E), hd,
+                                           &zero, S, CUDA_R_32F, N, static_cast<long long>(nb) * N, heads, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) return false;
+            k_softmax_rows<<<static_cast<unsigned>(heads) * nb, 256, 0, st>>>(S, P, rs, N);
+            // O_h[i][d] = sum_j P[i][j] * v[j][h*hd + d]   (column-major hd x nb, ldc E)
+            if (cublasGemmStridedBatchedEx(h, CUBLAS_OP_N, CUBLAS_OP_N, hd, nb, N, &one, vh, CUDA_R_16F, static_cast<int>(E), hd, P, CUDA_R_16F, N, static_cast<long long>(nb) * N, &zero,
+                                           o + static_cast<size_t>(i0) * E, CUDA_R_32F, static_cast<int>(E), hd, heads, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) return false;
+            k_div_rows<<<dim3(nb, heads), 64, 0, st>>>(o + static_cast<size_t>(i0) * E, rs, nb, heads, hd, static_cast<int>(E));
+        }
+        return true;
+    }
+
     // rgb: w x h (multiples of 48) -> rows [tokens x out_dim]
     bool encode(const uint8_t* rgb, int w, int h, std::vector<float>& out, std::string& err) {
         const int align = patch * merge;
@@ -286,8 +375,10 @@ struct VisionEncoder::Impl {
             launch_rms(v, nullptr, nullptr, v, N * heads, hd, eps, st);
             k_vrope<<<dim3(N, heads), 32, 0, st>>>(q, heads, hd, dpx, dpy, freqs);
             k_vrope<<<dim3(N, heads), 32, 0, st>>>(k, heads, hd, dpx, dpy, freqs);
-            k_tocache<<<4096, 256, 0, st>>>(k, v, N, heads, hd, kc, vc);
-            launch_attention(q, kc, vc, o, part, N, heads, heads, hd, N, 0, 1.0f, dpos, 1, st);
+            if (!attention_tc(q, k, v, o, N)) {
+                k_tocache<<<4096, 256, 0, st>>>(k, v, N, heads, hd, kc, vc);
+                launch_attention(q, kc, vc, o, part, N, heads, heads, hd, N, 0, 1.0f, dpos, 1, st);
+            }
             linear(b.o, b.co, o, dp, N, sc, err);
             launch_rms(dp, b.apn, x, x, N, E, eps, st);
             launch_rms(x, b.ln2, nullptr, xn, N, E, eps, st);
@@ -325,6 +416,7 @@ VisionEncoder::~VisionEncoder() {
     if (!p_) return;
     cudaSetDevice(p_->device);
     for (void* a : p_->allocs) cudaFree(a);
+    if (p_->tc_buf) cudaFree(p_->tc_buf);
     if (p_->st) cudaStreamDestroy(p_->st);
 }
 int VisionEncoder::n_embd() const { return p_->out_dim; }
