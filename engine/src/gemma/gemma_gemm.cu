@@ -168,11 +168,11 @@ __global__ void k_dequant_lora(const uint8_t* __restrict__ w, OT* __restrict__ o
 }
 
 // x [n][K] fp32 -> h [n][K] fp16 scaled by a power of two so the row's largest value lands in [256, 512); inv[n] = 1 / scale
-__global__ void k_prep(const float* __restrict__ x, __half* __restrict__ h, float* __restrict__ inv, int K) {
+__global__ void k_prep(const float* __restrict__ x, __half* __restrict__ h, float* __restrict__ inv, int K, float cmin, float cmax) {
     const float* xr = x + static_cast<size_t>(blockIdx.x) * K;
     __half* hr = h + static_cast<size_t>(blockIdx.x) * K;
     float m = 0.f;
-    for (int k = threadIdx.x; k < K; k += blockDim.x) m = fmaxf(m, fabsf(xr[k]));
+    for (int k = threadIdx.x; k < K; k += blockDim.x) m = fmaxf(m, fabsf(fminf(fmaxf(xr[k], cmin), cmax)));
     __shared__ float red[32];
     for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
     if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = m;
@@ -190,11 +190,11 @@ __global__ void k_prep(const float* __restrict__ x, __half* __restrict__ h, floa
         inv[blockIdx.x] = isc;
     }
     __syncthreads();
-    for (int k = threadIdx.x; k < K; k += blockDim.x) hr[k] = __float2half(xr[k] * sc);
+    for (int k = threadIdx.x; k < K; k += blockDim.x) hr[k] = __float2half(fminf(fmaxf(xr[k], cmin), cmax) * sc);
 }
 
-__global__ void k_rowscale(float* __restrict__ o, const float* __restrict__ inv, int N, size_t total) {
-    for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < total; i += static_cast<size_t>(gridDim.x) * blockDim.x) o[i] *= inv[i / N];
+__global__ void k_rowscale(float* __restrict__ o, const float* __restrict__ inv, int N, size_t total, float omin, float omax) {
+    for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < total; i += static_cast<size_t>(gridDim.x) * blockDim.x) o[i] = fminf(fmaxf(o[i] * inv[i / N], omin), omax);
 }
 
 struct Ctx {
@@ -285,7 +285,7 @@ void* gemm_handle(cudaStream_t s) {
     return c ? c->h : nullptr;
 }
 
-bool launch_gemm(int type, const void* W, int N, int K, const float* xf, float* out, int ncols, cudaStream_t s, const LoraRef* lora) {
+bool launch_gemm(int type, const void* W, int N, int K, const float* xf, float* out, int ncols, cudaStream_t s, const LoraRef* lora, const ClipRef* clip) {
     if (env_off() || !xf || ncols < GEMM_MIN_COLS || !supported(type, K)) return false;
     const size_t welems = static_cast<size_t>(N) * K;
     if (welems > GEMM_MAX_WEIGHT_ELEMS) return false;
@@ -309,13 +309,14 @@ bool launch_gemm(int type, const void* W, int N, int K, const float* xf, float* 
     if (!grow(c->x, c->xcap, static_cast<size_t>(ncols) * K) || !grow(c->inv, c->icap, static_cast<size_t>(ncols))) return false;
     const __half* wh = direct ? static_cast<const __half*>(W) : c->w;
     if (!direct) dequant_to<__half>(type, W, welems, c->w, s, lora ? lora->A : nullptr, lora ? lora->B : nullptr, lora ? lora->r : 0, lora ? lora->scale : 0.f, K);
-    k_prep<<<ncols, 256, 0, s>>>(xf, c->x, c->inv, K);
+    const float imin = clip ? clip->imin : -3.4e38f, imax = clip ? clip->imax : 3.4e38f, omin = clip ? clip->omin : -3.4e38f, omax = clip ? clip->omax : 3.4e38f;
+    k_prep<<<ncols, 256, 0, s>>>(xf, c->x, c->inv, K, imin, imax);
     const float one = 1.f, zero = 0.f;
     const cublasStatus_t st = cublasGemmEx(c->h, CUBLAS_OP_T, CUBLAS_OP_N, N, ncols, K, &one, wh, CUDA_R_16F, K, c->x, CUDA_R_16F, K, &zero, out, CUDA_R_32F, N, CUBLAS_COMPUTE_32F,
                                            CUBLAS_GEMM_DEFAULT_TENSOR_OP);
     if (st != CUBLAS_STATUS_SUCCESS) { fprintf(stderr, "strata-gemma: cublas gemm failed (%d), using the quantized kernels\n", static_cast<int>(st)); return false; }
     const size_t total = static_cast<size_t>(ncols) * N;
-    k_rowscale<<<static_cast<int>(std::min<size_t>((total + 255) / 256, 8192)), 256, 0, s>>>(out, c->inv, N, total);
+    k_rowscale<<<static_cast<int>(std::min<size_t>((total + 255) / 256, 8192)), 256, 0, s>>>(out, c->inv, N, total, omin, omax);
     return true;
 }
 

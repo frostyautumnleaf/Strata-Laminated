@@ -12,7 +12,8 @@ constexpr size_t GEMM_MAX_WEIGHT_ELEMS = size_t(96) << 20;  // the half-precisio
 // Set GEMMA_NO_GEMM=1 to turn it off.
 struct LoraRef { const float* A; const float* B; int r; float scale; };   // y += scale * B (A x), A: [r][K], B: [N][r]
 // lora (may be null): merged into the dense copy of the weight on the way, so it costs next to nothing
-bool launch_gemm(int type, const void* W, int N, int K, const float* xf, float* out, int ncols, cudaStream_t s, const LoraRef* lora = nullptr);
+struct ClipRef { float imin, imax, omin, omax; };   // the picture tower clamps the input and the output of its linears
+bool launch_gemm(int type, const void* W, int N, int K, const float* xf, float* out, int ncols, cudaStream_t s, const LoraRef* lora = nullptr, const ClipRef* clip = nullptr);
 bool gemm_available();
 // y[n][N] += scale * B (A x) in fp32 on cuBLAS (A: [r][K], B: [N][r]; t: scratch of n * r floats); false: use the plain kernels
 bool launch_lora_gemm(const float* A, const float* B, int r, float scale, const float* x, float* t, float* y, int n, int K, int N, cudaStream_t s);

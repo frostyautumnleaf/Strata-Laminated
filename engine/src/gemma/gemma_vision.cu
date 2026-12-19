@@ -281,6 +281,8 @@ struct VisionEncoder::Impl {
     }
 
     bool linear(const W& w, const Clip& c, const float* in, float* out, int n, float* scratch, std::string& err) {
+        const ClipRef cr{c.imin, c.imax, c.omin, c.omax};
+        if (launch_gemm(w.type, w.p, w.N, w.K, in, out, n, st, nullptr, &cr)) return true;   // the clamps are part of the tensor-core product
         const float* src = in;
         const bool cin = c.imin > -1e38f || c.imax < 1e38f;
         if (cin) {
