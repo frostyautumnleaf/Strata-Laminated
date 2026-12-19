@@ -436,6 +436,7 @@ static const Q81* ensure_q81(int type, const Q81* xq, const float* xf, int K, in
 void launch_mmvq_lora(int type, const void* W, int N, int K, const Q81* xq, const float* xf, float* out, int ncols, cudaStream_t s, const float* la, const float* lb, int r, float ls, float* lt) {
     const LoraRef ref{la, lb, r, ls};
     if (launch_gemm(type, W, N, K, xf, out, ncols, s, la ? &ref : nullptr)) return;
+    if (la && launch_gemm(type, W, N, K, xf, out, ncols, s, nullptr)) { launch_lora(la, lb, r, ls, xf, lt, out, ncols, K, N, s); return; }   // an adapter too big to merge
     mmvq_kernels(type, W, N, K, ensure_q81(type, xq, xf, K, ncols, s), xf, out, ncols, s);
     if (la) launch_lora(la, lb, r, ls, xf, lt, out, ncols, K, N, s);
 }

@@ -114,6 +114,49 @@ __global__ void k_dequant(const uint8_t* __restrict__ w, OT* __restrict__ out, s
     }
 }
 
+// the same with the adapter merged: a block takes 256 columns of 64 rows, keeps the 256 columns of A in shared memory (r <= 32) and reuses them for every row
+constexpr int LORA_TR = 64, LORA_TK = 256, LORA_MAX_R = 32;
+template <int TYPE, typename OT>
+__global__ void k_dequant_lora(const uint8_t* __restrict__ w, OT* __restrict__ out, int N, int K, const float* __restrict__ la, const float* __restrict__ lb, int r, float ls) {
+    extern __shared__ float At[];   // [r][LORA_TK]
+    const int kt = blockIdx.x * LORA_TK;
+    for (int idx = threadIdx.x; idx < r * LORA_TK; idx += blockDim.x) {
+        const int j = idx / LORA_TK, c = idx % LORA_TK;
+        At[idx] = kt + c < K ? la[static_cast<size_t>(j) * K + kt + c] : 0.f;
+    }
+    __syncthreads();
+    const int lane = threadIdx.x & 31, wp = threadIdx.x >> 5;
+    const int k = kt + lane * 8;
+    if (k >= K) return;
+    const int rowEnd = min(N, (blockIdx.y + 1) * LORA_TR);
+    for (int row = blockIdx.y * LORA_TR + wp; row < rowEnd; row += blockDim.x / 32) {
+        const size_t i = static_cast<size_t>(row) * K + k;
+        float v[8];
+#pragma unroll
+        for (int u = 0; u < 8; ++u) v[u] = elem<TYPE>(w, i + u);
+        float d[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        const float* br = lb + static_cast<size_t>(row) * r;
+        for (int j = 0; j < r; ++j) {
+            const float b = br[j];
+            const float4 a0 = *reinterpret_cast<const float4*>(At + j * LORA_TK + lane * 8);
+            const float4 a1 = *reinterpret_cast<const float4*>(At + j * LORA_TK + lane * 8 + 4);
+            d[0] += b * a0.x; d[1] += b * a0.y; d[2] += b * a0.z; d[3] += b * a0.w;
+            d[4] += b * a1.x; d[5] += b * a1.y; d[6] += b * a1.z; d[7] += b * a1.w;
+        }
+#pragma unroll
+        for (int u = 0; u < 8; ++u) v[u] += ls * d[u];
+        if constexpr (sizeof(OT) == 2) {
+            __half2 h2[4];
+#pragma unroll
+            for (int u = 0; u < 4; ++u) h2[u] = __floats2half2_rn(v[2 * u], v[2 * u + 1]);
+            *reinterpret_cast<uint4*>(out + i) = *reinterpret_cast<uint4*>(h2);
+        } else {
+            *reinterpret_cast<float4*>(out + i) = make_float4(v[0], v[1], v[2], v[3]);
+            *reinterpret_cast<float4*>(out + i + 4) = make_float4(v[4], v[5], v[6], v[7]);
+        }
+    }
+}
+
 // x [n][K] fp32 -> h [n][K] fp16 scaled by a power of two so the row's largest value lands in [256, 512); inv[n] = 1 / scale
 __global__ void k_prep(const float* __restrict__ x, __half* __restrict__ h, float* __restrict__ inv, int K) {
     const float* xr = x + static_cast<size_t>(blockIdx.x) * K;
@@ -182,20 +225,38 @@ bool env_off() { static const bool off = std::getenv("GEMMA_NO_GEMM") != nullptr
 
 template <typename OT>
 void dequant_to(int type, const void* W, size_t n, OT* out, cudaStream_t s, const float* la = nullptr, const float* lb = nullptr, int r = 0, float ls = 0.f, int K = 1) {
-    const int blocks = static_cast<int>(std::min<size_t>((n / 8 + 255) / 256, 16384));
     const uint8_t* w = static_cast<const uint8_t*>(W);
+    if (la) {
+        const int N = static_cast<int>(n / K);
+        const dim3 grid((K + LORA_TK - 1) / LORA_TK, (N + LORA_TR - 1) / LORA_TR);
+        const size_t sm = static_cast<size_t>(r) * LORA_TK * sizeof(float);
+        switch (type) {
+            case T_F32: k_dequant_lora<T_F32, OT><<<grid, 256, sm, s>>>(w, out, N, K, la, lb, r, ls); break;
+            case T_F16: k_dequant_lora<T_F16, OT><<<grid, 256, sm, s>>>(w, out, N, K, la, lb, r, ls); break;
+            case T_BF16: k_dequant_lora<T_BF16, OT><<<grid, 256, sm, s>>>(w, out, N, K, la, lb, r, ls); break;
+            case T_Q8_0: k_dequant_lora<T_Q8_0, OT><<<grid, 256, sm, s>>>(w, out, N, K, la, lb, r, ls); break;
+            case T_Q4_0: k_dequant_lora<T_Q4_0, OT><<<grid, 256, sm, s>>>(w, out, N, K, la, lb, r, ls); break;
+            case T_Q4_K: k_dequant_lora<T_Q4_K, OT><<<grid, 256, sm, s>>>(w, out, N, K, la, lb, r, ls); break;
+            case T_Q5_K: k_dequant_lora<T_Q5_K, OT><<<grid, 256, sm, s>>>(w, out, N, K, la, lb, r, ls); break;
+            case T_Q6_K: k_dequant_lora<T_Q6_K, OT><<<grid, 256, sm, s>>>(w, out, N, K, la, lb, r, ls); break;
+            default: break;
+        }
+        return;
+    }
+    const int blocks = static_cast<int>(std::min<size_t>((n / 8 + 255) / 256, 16384));
     switch (type) {
-        case T_F32: k_dequant<T_F32, OT><<<blocks, 256, 0, s>>>(w, out, n, la, lb, r, ls, K); break;
-        case T_F16: k_dequant<T_F16, OT><<<blocks, 256, 0, s>>>(w, out, n, la, lb, r, ls, K); break;
-        case T_BF16: k_dequant<T_BF16, OT><<<blocks, 256, 0, s>>>(w, out, n, la, lb, r, ls, K); break;
-        case T_Q8_0: k_dequant<T_Q8_0, OT><<<blocks, 256, 0, s>>>(w, out, n, la, lb, r, ls, K); break;
-        case T_Q4_0: k_dequant<T_Q4_0, OT><<<blocks, 256, 0, s>>>(w, out, n, la, lb, r, ls, K); break;
-        case T_Q4_K: k_dequant<T_Q4_K, OT><<<blocks, 256, 0, s>>>(w, out, n, la, lb, r, ls, K); break;
-        case T_Q5_K: k_dequant<T_Q5_K, OT><<<blocks, 256, 0, s>>>(w, out, n, la, lb, r, ls, K); break;
-        case T_Q6_K: k_dequant<T_Q6_K, OT><<<blocks, 256, 0, s>>>(w, out, n, la, lb, r, ls, K); break;
+        case T_F32: k_dequant<T_F32, OT><<<blocks, 256, 0, s>>>(w, out, n, nullptr, nullptr, 0, 0.f, K); break;
+        case T_F16: k_dequant<T_F16, OT><<<blocks, 256, 0, s>>>(w, out, n, nullptr, nullptr, 0, 0.f, K); break;
+        case T_BF16: k_dequant<T_BF16, OT><<<blocks, 256, 0, s>>>(w, out, n, nullptr, nullptr, 0, 0.f, K); break;
+        case T_Q8_0: k_dequant<T_Q8_0, OT><<<blocks, 256, 0, s>>>(w, out, n, nullptr, nullptr, 0, 0.f, K); break;
+        case T_Q4_0: k_dequant<T_Q4_0, OT><<<blocks, 256, 0, s>>>(w, out, n, nullptr, nullptr, 0, 0.f, K); break;
+        case T_Q4_K: k_dequant<T_Q4_K, OT><<<blocks, 256, 0, s>>>(w, out, n, nullptr, nullptr, 0, 0.f, K); break;
+        case T_Q5_K: k_dequant<T_Q5_K, OT><<<blocks, 256, 0, s>>>(w, out, n, nullptr, nullptr, 0, 0.f, K); break;
+        case T_Q6_K: k_dequant<T_Q6_K, OT><<<blocks, 256, 0, s>>>(w, out, n, nullptr, nullptr, 0, 0.f, K); break;
         default: break;
     }
 }
+
 bool supported(int type, int K) {
     switch (type) {
         case T_F32: case T_F16: case T_BF16: return true;
@@ -218,6 +279,7 @@ bool launch_gemm(int type, const void* W, int N, int K, const float* xf, float* 
     if (env_off() || !xf || ncols < GEMM_MIN_COLS || !supported(type, K)) return false;
     const size_t welems = static_cast<size_t>(N) * K;
     if (welems > GEMM_MAX_WEIGHT_ELEMS) return false;
+    if (lora && (lora->r > LORA_MAX_R || lora->r < 1 || K % 8 != 0)) return false;   // the caller then multiplies without the adapter and adds it on its own
     Ctx* c = ctx_for(s);
     if (!c) return false;
     static const bool ref32 = std::getenv("GEMMA_GEMM_FP32") != nullptr;   // debugging: exact fp32 product, the yardstick for the half-precision path
