@@ -128,31 +128,41 @@ __global__ void k_dequant_lora(const uint8_t* __restrict__ w, OT* __restrict__ o
     const int lane = threadIdx.x & 31, wp = threadIdx.x >> 5;
     const int k = kt + lane * 8;
     if (k >= K) return;
-    const int rowEnd = min(N, (blockIdx.y + 1) * LORA_TR);
-    for (int row = blockIdx.y * LORA_TR + wp; row < rowEnd; row += blockDim.x / 32) {
-        const size_t i = static_cast<size_t>(row) * K + k;
-        float v[8];
+    // each warp takes 8 rows of the block's 64, four at a time: one read of A from shared memory serves four rows
+    for (int g = 0; g < 2; ++g) {
+        const int row0 = blockIdx.y * LORA_TR + wp * 8 + g * 4;
+        if (row0 >= N) break;
+        float v[4][8], d[4][8];
 #pragma unroll
-        for (int u = 0; u < 8; ++u) v[u] = elem<TYPE>(w, i + u);
-        float d[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-        const float* br = lb + static_cast<size_t>(row) * r;
+        for (int rr = 0; rr < 4; ++rr) {
+#pragma unroll
+            for (int u = 0; u < 8; ++u) { v[rr][u] = row0 + rr < N ? elem<TYPE>(w, static_cast<size_t>(row0 + rr) * K + k + u) : 0.f; d[rr][u] = 0.f; }
+        }
         for (int j = 0; j < r; ++j) {
-            const float b = br[j];
             const float4 a0 = *reinterpret_cast<const float4*>(At + j * LORA_TK + lane * 8);
             const float4 a1 = *reinterpret_cast<const float4*>(At + j * LORA_TK + lane * 8 + 4);
-            d[0] += b * a0.x; d[1] += b * a0.y; d[2] += b * a0.z; d[3] += b * a0.w;
-            d[4] += b * a1.x; d[5] += b * a1.y; d[6] += b * a1.z; d[7] += b * a1.w;
+#pragma unroll
+            for (int rr = 0; rr < 4; ++rr) {
+                const float b = row0 + rr < N ? lb[static_cast<size_t>(row0 + rr) * r + j] : 0.f;
+                d[rr][0] += b * a0.x; d[rr][1] += b * a0.y; d[rr][2] += b * a0.z; d[rr][3] += b * a0.w;
+                d[rr][4] += b * a1.x; d[rr][5] += b * a1.y; d[rr][6] += b * a1.z; d[rr][7] += b * a1.w;
+            }
         }
 #pragma unroll
-        for (int u = 0; u < 8; ++u) v[u] += ls * d[u];
-        if constexpr (sizeof(OT) == 2) {
-            __half2 h2[4];
+        for (int rr = 0; rr < 4; ++rr) {
+            if (row0 + rr >= N) break;
+            const size_t i = static_cast<size_t>(row0 + rr) * K + k;
 #pragma unroll
-            for (int u = 0; u < 4; ++u) h2[u] = __floats2half2_rn(v[2 * u], v[2 * u + 1]);
-            *reinterpret_cast<uint4*>(out + i) = *reinterpret_cast<uint4*>(h2);
-        } else {
-            *reinterpret_cast<float4*>(out + i) = make_float4(v[0], v[1], v[2], v[3]);
-            *reinterpret_cast<float4*>(out + i + 4) = make_float4(v[4], v[5], v[6], v[7]);
+            for (int u = 0; u < 8; ++u) v[rr][u] += ls * d[rr][u];
+            if constexpr (sizeof(OT) == 2) {
+                __half2 h2[4];
+#pragma unroll
+                for (int u = 0; u < 4; ++u) h2[u] = __floats2half2_rn(v[rr][2 * u], v[rr][2 * u + 1]);
+                *reinterpret_cast<uint4*>(out + i) = *reinterpret_cast<uint4*>(h2);
+            } else {
+                *reinterpret_cast<float4*>(out + i) = make_float4(v[rr][0], v[rr][1], v[rr][2], v[rr][3]);
+                *reinterpret_cast<float4*>(out + i + 4) = make_float4(v[rr][4], v[rr][5], v[rr][6], v[rr][7]);
+            }
         }
     }
 }
