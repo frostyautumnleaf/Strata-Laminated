@@ -20,7 +20,7 @@ python terminal/serve/server.py --engine strata --config ~/gemma-run/run.json
   output, post-norms with eps 1e-8, a parameter-free norm after the embedding, logit scale 0.196 and softcap 20.
 * Attention: split-KV online softmax over a half-precision cache; sliding layers keep a ring of `window + max(chunk, 4096)` positions, so a request that shares a prefix with the last one
   rewinds instead of re-reading (`session_reuse=1`).
-* Pictures (Gemma 4, `--mmproj`): the `gemma4v` tower (16 blocks, 12 heads, 16-pixel patches, 3x3 merge, 70..1120 tokens per picture) runs on the first card; the picture is resized to a
+* Pictures (Gemma 4, `--mmproj`): the `gemma4v` tower (16 blocks, 12 heads, 16-pixel patches, 3x3 merge, 70..1120 tokens per picture) runs on the first card (`--vision-gpus 1,2` puts a copy of the tower on helper cards too; pictures go to whichever card would finish one first); the picture is resized to a
   multiple of 48 pixels (Catmull-Rom) and the template's `<|image|>` expands to `<|image>` + N x `<|image|>` + `<image|>`.
 * Layers split over cards by free memory (`--gpu 0,1,2`, `--layer-split a,b,c`); Gemma 4 stays on one card because of the shared K/V.
 
@@ -46,6 +46,20 @@ checked on 4 prompts of 400 tokens, 2 identical, the others first differ at toke
 It needs the whole model on one card and is refused with `--loop-adapter`.  `GEN ... mtp=0` turns it off for a request, `INFO` says `mtp=1 mtp_draft=N`, `STAT` ends with `mtp_drafted=` `mtp_accepted=`.
 RTX 5070 Ti, E4B Q8_K_XL, 400 generated tokens: plain 91 tok/s; MTP with 2 / 3 / 4 / 6 guesses 137 / 142 / 123 / 110 tok/s (acceptance 52 / 43 / 38 / 25 %), so 3 is the default;
 with the computer-use LoRA loaded (an unmerged adapter costs speed): plain 68, MTP 104-127 tok/s.  Prompt pictures are fine (they are in the cache like any token).
+
+## Speed of a long prompt (tensor cores)
+
+An agent step is a prompt of ~1800 tokens (four 1296x720 pictures at ~420 tokens each) and ~20 generated tokens, so prompt reading and picture encoding decide the latency, not decoding.
+
+* A product with 32 or more columns (a prompt chunk, the picture tower) does not use the mat-vec kernels: the weight is dequantized to fp16 (a LoRA adapter of rank <= 32 is merged into it while it is built) and multiplied
+  with cuBLAS (fp16 in, fp32 accumulate). Activations carry a per-row power-of-two scale. The 262144-row output head stays on the mat-vec kernels. Against an exact fp32 product this is closer than the quantized
+  path was: mean logit error 0.12% against 1.36% (top-1 agreement 100% against 98.9%); with the LoRA 0.15% against 1.17%.
+* Prompt attention (`launch_attention_tc`) and the picture tower's attention are batched cuBLAS products (scores, a masked softmax kernel, probabilities times V); the logits stay within 0.11% of the scalar kernel.
+* `--chunk N` (default 256): a wider chunk keeps the tensor cores busier; 2048 is the fastest measured (a chunk above 512 used to overrun the attention scratch buffer, which is fixed). The text before the first
+  picture is read as a chunk of its own while the cards encode the pictures; the prompt waits for a picture only when it reaches its rows.
+* Switches for checking: `GEMMA_NO_GEMM=1` (the old kernels), `GEMMA_ATT_OLD=1` (the scalar attention), `GEMMA_GEMM_FP32=1` (exact fp32, also merges the LoRA in fp32), `GEMMA_GEMM_CHECK=1` (compares each product
+  with the old kernels), `GEMMA_VIS_OLD=1`, `GEMMA_PROF=1` (time per kind of operation, printed at exit), `GEMMA_TRACE=1` (one `[trace]` line per request: pictures, prompt, decode).
+* Measured, one agent step (4 pictures, 1795 prompt tokens, 19 generated, LoRA + MTP): RTX 5070 Ti 5.6 s -> 1.2 s; RTX 3060 (card 0 for the model, cards 1 and 2 for pictures) 16.4 s -> 2.0 s.
 
 ## Serve side
 
